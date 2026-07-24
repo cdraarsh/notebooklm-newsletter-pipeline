@@ -1,0 +1,52 @@
+{
+  "name": "notebooklm-newsletter-pipeline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local Gmail-to-NotebookLM newsletter digest pipeline with optional media publishing and a localhost dashboard.",
+  "type": "module",
+  "scripts": {
+    "test": "npm run test:newsletter && npm run test:dashboard",
+    "test:newsletter": "node --test --experimental-test-coverage --test-coverage-include=scripts/newsletter-common.mjs --test-coverage-include=scripts/newsletter-runner.mjs --test-coverage-lines=80 --test-coverage-branches=80 --test-coverage-functions=80 tests/*.test.mjs",
+    "test:dashboard": "npm --prefix web test",
+    "lint": "eslint scripts tests",
+    "format": "prettier --write \"{scripts,tests,web/app,web/components,web/lib,web/tests}/**/*.{mjs,ts,tsx,css}\" \"*.{json,md,mjs}\" \"docs/**/*.md\" \"web/*.{json,md,mjs,ts}\"",
+    "format:check": "prettier --check \"{scripts,tests,web/app,web/components,web/lib,web/tests}/**/*.{mjs,ts,tsx,css}\" \"*.{json,md,mjs}\" \"docs/**/*.md\" \"web/*.{json,md,mjs,ts}\"",
+    "check": "npm run format:check && npm run lint && npm test && npm --prefix web run lint && npm --prefix web run build",
+    "newsletter": "node scripts/newsletter-runner.mjs",
+    "newsletter:today": "node scripts/newsletter-runner.mjs --today",
+    "newsletter:scheduled": "node scripts/newsletter-runner.mjs --scheduled",
+    "newsletter:check": "node scripts/newsletter-runner.mjs --check",
+    "newsletter:youtube-auth": "node scripts/yt-auth.mjs",
+    "newsletter:youtube-test-upload": "node scripts/yt-auth.mjs --test-upload",
+    "newsletter:dashboard": "npm --prefix web run dev"
+  },
+  "keywords": [
+    "notebooklm",
+    "newsletter",
+    "gmail",
+    "automation"
+  ],
+  "author": "cdraarsh",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cdraarsh/notebooklm-newsletter-pipeline.git"
+  },
+  "homepage": "https://github.com/cdraarsh/notebooklm-newsletter-pipeline#readme",
+  "bugs": {
+    "url": "https://github.com/cdraarsh/notebooklm-newsletter-pipeline/issues"
+  },
+  "engines": {
+    "node": ">=20.9.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "dotenv": "^16.6.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.2",
+    "eslint": "^9.39.2",
+    "globals": "^17.7.0",
+    "prettier": "^3.8.3"
+  }
+}

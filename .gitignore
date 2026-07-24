@@ -1,0 +1,37 @@
+node_modules/
+web/node_modules/
+web/.next/
+coverage/
+*.tsbuildinfo
+
+# Environment and credentials (the placeholder template is intentionally tracked)
+.env*
+!.env.example
+gcp-oauth*.json
+client_secret*.json
+credentials*.json
+token*.json
+cookies*.json
+rclone.conf
+
+# Local authentication, runtime state, and generated media
+.newsletter/
+.gmail-mcp/
+.notebooklm-mcp-cli/
+.config/rclone/
+.config/youtube-uploader-mcp/
+.youtube_uploader_channels_cache
+newsletter-*.m4a
+newsletter-*.mp3
+newsletter-*.mp4
+*.log
+
+# Tool and OS state
+.claude/
+.gstack/
+.serena/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+npm-debug.log*
