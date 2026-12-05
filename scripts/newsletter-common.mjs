@@ -305,7 +305,7 @@ export function renderMarkdownToSafeHtml(markdown) {
     .replace(/\*(.+?)\*/g, "<em>$1</em>")
     .replace(/\[(\d+(?:,\s*\d+)*)\]/g, "<sup>[$1]</sup>")
     .replace(/^---$/gm, "<hr>")
-    .replace(/^\* (.+)$/gm, "<li>$1</li>");
+    .replace(/^(?:\*|-) (.+)$/gm, "<li>$1</li>");
   html = html.replace(/((?:<li>.+<\/li>\n?)+)/g, "<ul>$1</ul>");
   return html
     .split(/\n{2,}/)

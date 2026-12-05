@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
@@ -41,39 +41,52 @@ function appendLog(logFile, date, message) {
   );
 }
 
-function lockIsStale(lock, now) {
-  if (!lock?.pid || !lock?.startedAt || !lock?.token) return true;
-  const startedAt = Date.parse(lock.startedAt);
-  if (!Number.isFinite(startedAt) || startedAt > now.getTime()) return true;
-  // ponytail: PID-only is the portable identity check; after rare PID reuse, verify no runner and remove the lock manually.
-  return !isPidRunning(lock.pid);
-}
-
 function acquireLock(lockFile, date, now) {
   const token = randomUUID();
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      createExclusiveLock(lockFile, {
-        pid: process.pid,
-        token,
-        date,
-        startedAt: now.toISOString(),
-      });
-      return { token, removedStale: attempt > 0 };
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
-      const before = existsSync(lockFile) ? readFileSync(lockFile, "utf8") : "";
-      const lock = readLock(lockFile);
-      if (!lockIsStale(lock, now)) {
+  const payload = {
+    pid: process.pid,
+    token,
+    date,
+    startedAt: now.toISOString(),
+  };
+  const acquisitionFile = `${lockFile}.acquiring`;
+
+  try {
+    createExclusiveLock(acquisitionFile, payload);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    throw new Error(
+      "Newsletter pipeline is already running or acquiring its lock. Check the setup guide if the acquisition file persists.",
+    );
+  }
+
+  try {
+    const prior = readLock(lockFile);
+    if (prior && isPidRunning(prior.pid)) {
+      throw new Error(
+        `Newsletter pipeline is already running for ${prior.date || "another date"}.`,
+      );
+    }
+    const removedStale = existsSync(lockFile);
+    if (removedStale) {
+      // Fail closed on malformed locks or those left by an interrupted older runner.
+      if (
+        !Number.isInteger(prior?.pid) ||
+        prior.pid <= 0 ||
+        !prior.token ||
+        !Number.isFinite(Date.parse(prior.startedAt))
+      ) {
         throw new Error(
-          `Newsletter pipeline is already running for ${lock.date || "another date"}.`,
+          "Newsletter lock is unreadable. See the setup guide for manual recovery.",
         );
       }
-      const after = existsSync(lockFile) ? readFileSync(lockFile, "utf8") : "";
-      if (before === after) rmSync(lockFile, { force: true });
+      rmSync(lockFile);
     }
+    createExclusiveLock(lockFile, payload);
+    return { token, removedStale };
+  } finally {
+    rmSync(acquisitionFile);
   }
-  throw new Error("Could not acquire newsletter lock.");
 }
 
 function releaseLock(lockFile, token) {
@@ -129,27 +142,28 @@ export async function runNewsletter({
     ensureDir(path);
   }
   const date = newsletterDate(now, options.today);
-  const prior = readHistoryEntry(config.historyDir, date);
-  if (
-    !options.check &&
-    !options.force &&
-    (prior?.status === "done" || prior?.success === true)
-  ) {
-    appendLog(config.logFile, date, "Already completed; skipping.");
-    return { status: "already-done", date, exitCode: 0 };
-  }
-
   const lock = acquireLock(config.lockFile, date, now);
-  if (lock.removedStale) appendLog(config.logFile, date, "Removed stale lock.");
-  appendLog(
-    config.logFile,
-    date,
-    options.check
-      ? "Starting read-only authentication check."
-      : `Starting${options.force ? " forced" : ""}${options.scheduled ? " scheduled" : ""} run.`,
-  );
-
   try {
+    const prior = readHistoryEntry(config.historyDir, date);
+    if (
+      !options.check &&
+      !options.force &&
+      (prior?.status === "done" || prior?.success === true)
+    ) {
+      appendLog(config.logFile, date, "Already completed; skipping.");
+      return { status: "already-done", date, exitCode: 0 };
+    }
+
+    if (lock.removedStale)
+      appendLog(config.logFile, date, "Removed stale lock.");
+    appendLog(
+      config.logFile,
+      date,
+      options.check
+        ? "Starting read-only authentication check."
+        : `Starting${options.force ? " forced" : ""}${options.scheduled ? " scheduled" : ""} run.`,
+    );
+
     const exitCode = await execute({
       date,
       check: options.check,

@@ -1,0 +1,202 @@
+import assert from "node:assert/strict";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { runPipeline } from "../scripts/daily-newsletter-pipeline.mjs";
+import {
+  loadNewsletterConfig,
+  readHistoryEntry,
+} from "../scripts/newsletter-common.mjs";
+import {
+  parseRunnerArgs,
+  runNewsletter,
+} from "../scripts/newsletter-runner.mjs";
+
+const date = "2026-07-23";
+const summary = [
+  "## Media operations",
+  "- The fictional City Desk newsletter publishes a Friday event calendar.",
+  "- The fictional Studio Notes newsletter outlines a checklist for caption review.",
+].join("\n");
+
+function fixture(t, overrides = {}) {
+  const stateDir = mkdtempSync(join(tmpdir(), "newsletter providers "));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const env = {
+    RECIPIENT_EMAIL: "reader@example.com",
+    NOTEBOOK_URL: "https://notebooklm.google.com/notebook/test-notebook",
+    NOTEBOOK_RESET_CONFIRMED: "true",
+    NOTEBOOK_RESET_NOTEBOOK_ID: "test-notebook",
+    NEWSLETTER_STATE_DIR: stateDir,
+    ...overrides,
+  };
+  const config = loadNewsletterConfig(env);
+  const messages = [];
+  const commands = [];
+  const uploads = [];
+  const state = {
+    sourceFailure: false,
+    emptySummary: false,
+    failedDownload: false,
+  };
+  const names = { one: "City Desk", two: "Studio Notes" };
+  const openClient = async () => ({
+    async callTool({ name, arguments: args }) {
+      switch (name) {
+        case "search_emails":
+          return {
+            content: [
+              {
+                text: "ID: one\nSubject: City Desk\nID: two\nSubject: Studio Notes",
+              },
+            ],
+          };
+        case "read_email":
+          return {
+            content: [
+              {
+                text: `Subject: ${names[args.messageId]}\n\nFictional example newsletter.`,
+              },
+            ],
+          };
+        case "send_email":
+          messages.push(args);
+          return { content: [{ text: '{"sent":true}' }] };
+        default:
+          throw new Error(`Unexpected test tool ${name}`);
+      }
+    },
+    async close() {},
+  });
+  function notebook(args) {
+    const [resource, action] = args;
+    commands.push(`${resource} ${action}`);
+    switch (`${resource} ${action}`) {
+      case "source list":
+        return "old-source-id";
+      case "source delete":
+        return "";
+      case "source add":
+        if (state.sourceFailure && args.includes("Studio Notes")) {
+          throw new Error("Fixture source import failed.");
+        }
+        return "";
+      case "notebook query":
+        return JSON.stringify({ answer: state.emptySummary ? "   " : summary });
+      case "studio status":
+        return args.includes("--artifact-id") ? '{"status":"completed"}' : "[]";
+      case "audio create":
+      case "video create":
+        return JSON.stringify({ artifact_id: `fixture-${resource}` });
+      case "download audio":
+      case "download video":
+        writeFileSync(
+          args.at(-1),
+          state.failedDownload ? "partial" : "fixture media",
+        );
+        if (state.failedDownload) throw new Error("Fixture download failed.");
+        return "";
+      default:
+        throw new Error(`Unexpected test command ${resource} ${action}`);
+    }
+  }
+  const options = parseRunnerArgs(["--scheduled"]);
+  const run = () =>
+    runNewsletter({
+      env,
+      now: new Date(2026, 6, 24, 12),
+      options,
+      execute: async ({ date: requestedDate }) => {
+        await runPipeline(
+          config,
+          { ...options, date: requestedDate },
+          {
+            notebook,
+            openClient,
+            driveCommand: (args) => {
+              uploads.push(args);
+              return "https://example.com/fixture";
+            },
+            wait: async () => {},
+          },
+        );
+        return 0;
+      },
+    });
+  return { config, commands, messages, state, run, uploads };
+}
+
+test("builds and delivers a digest to a fixture mailbox and records success", async (t) => {
+  const f = fixture(t);
+  const result = await f.run();
+
+  assert.equal(result.status, "done");
+  assert.equal(f.messages.length, 1);
+  const [message] = f.messages;
+  assert.deepEqual(message.to, ["reader@example.com"]);
+  assert.equal(message.subject, `Newsletter Digest - ${date}`);
+  assert.match(message.body, /Sources processed: 2/);
+  assert.match(message.htmlBody, /fictional City Desk newsletter/i);
+  assert.equal(readHistoryEntry(f.config.historyDir, date).success, true);
+  assert.equal((await f.run()).status, "already-done");
+  assert.equal(f.messages.length, 1);
+
+  assert.equal(
+    readFileSync(
+      new URL("../docs/example-digest.html", import.meta.url),
+      "utf8",
+    ),
+    message.htmlBody + "\n",
+  );
+});
+
+test("keeps a date retryable after a partial source import", async (t) => {
+  const f = fixture(t);
+  f.state.sourceFailure = true;
+  assert.equal((await f.run()).status, "failed");
+  assert.ok(!f.commands.includes("notebook query"));
+  assert.equal(f.messages.length, 0);
+  assert.equal(readHistoryEntry(f.config.historyDir, date).success, false);
+
+  f.state.sourceFailure = false;
+  assert.equal((await f.run()).status, "done");
+  assert.equal(f.messages.length, 1);
+});
+
+test("retries the summary and sends no email when all answers are empty", async (t) => {
+  const f = fixture(t);
+  f.state.emptySummary = true;
+  assert.equal((await f.run()).status, "failed");
+  assert.equal(
+    f.commands.filter((command) => command === "notebook query").length,
+    3,
+  );
+  assert.equal(f.messages.length, 0);
+  assert.equal(readHistoryEntry(f.config.historyDir, date).success, false);
+});
+
+test("retains previous media when a new download fails before publication", async (t) => {
+  const f = fixture(t, { RCLONE_REMOTE: "unused", DRIVE_FOLDER: "newsletter" });
+  const oldMedia = join(f.config.audioDir, `newsletter-${date}.m4a`);
+  mkdirSync(f.config.audioDir, { recursive: true });
+  writeFileSync(oldMedia, "old complete media");
+  f.state.failedDownload = true;
+
+  assert.equal((await f.run()).status, "done");
+  assert.match(
+    f.messages[0].body,
+    /Audio: not configured or generation failed/,
+  );
+  assert.deepEqual(f.uploads, []);
+  assert.equal(readFileSync(oldMedia, "utf8"), "old complete media");
+  assert.deepEqual(readdirSync(f.config.audioDir), [`newsletter-${date}.m4a`]);
+});

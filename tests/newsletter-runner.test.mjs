@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -262,3 +264,84 @@ test("fails before execution when required authentication configuration is missi
   );
   assert.equal(called, false);
 });
+
+test("fails closed when a lock publication or recovery is in progress", async () => {
+  const stateDir = tempState();
+  const lock = join(stateDir, "newsletter.lock");
+  const acquisition = `${lock}.acquiring`;
+  writeFileSync(acquisition, "");
+  writeFileSync(lock, "");
+  const attempt = () =>
+    runNewsletter({
+      env: makeEnv(stateDir),
+      now: new Date(2026, 6, 24, 12),
+      options: parseRunnerArgs(["--force"]),
+      execute: async () => assert.fail("The notebook runner must not start."),
+    });
+  await assert.rejects(attempt(), /already running or acquiring/);
+  assert.equal(existsSync(acquisition), true);
+  assert.equal(existsSync(lock), true);
+});
+
+test("holds a malformed lock for operator recovery", async () => {
+  const stateDir = tempState();
+  const lock = join(stateDir, "newsletter.lock");
+  writeFileSync(lock, "");
+  await assert.rejects(
+    runNewsletter({
+      env: makeEnv(stateDir),
+      now: new Date(2026, 6, 24, 12),
+      execute: async () => assert.fail("The notebook runner must not start."),
+    }),
+    /lock is unreadable/,
+  );
+  assert.equal(existsSync(lock), true);
+  assert.equal(existsSync(`${lock}.acquiring`), false);
+});
+
+test(
+  "a second process cannot execute the same date during or after completion",
+  { timeout: 5000 },
+  async (t) => {
+    const stateDir = tempState();
+    const env = makeEnv(stateDir);
+    const runner = new URL("../scripts/newsletter-runner.mjs", import.meta.url);
+    const now = new Date(2026, 6, 24, 12);
+    const program = `
+    import { runNewsletter } from ${JSON.stringify(runner.href)};
+    const result = await runNewsletter({
+      env: ${JSON.stringify(env)},
+      now: new Date(${now.getTime()}),
+      execute: async () => {
+        process.stdout.write("locked");
+        await new Promise((resolve) => process.stdin.once("end", resolve).resume());
+        return 0;
+      },
+    });
+    process.exitCode = result.exitCode;
+  `;
+    const child = spawn(
+      process.execPath,
+      ["--input-type=module", "-e", program],
+      {
+        stdio: ["pipe", "pipe", "inherit"],
+        env: { PATH: process.env.PATH },
+      },
+    );
+    t.after(() => child.kill());
+    const exited = once(child, "exit");
+
+    assert.equal(String((await once(child.stdout, "data"))[0]), "locked");
+    const contender = () =>
+      runNewsletter({
+        env,
+        now,
+        execute: async () =>
+          assert.fail("The contender must not execute the pipeline."),
+      });
+    await assert.rejects(contender(), /already running/);
+    child.stdin.end();
+    assert.equal((await exited)[0], 0);
+    assert.equal((await contender()).status, "already-done");
+  },
+);

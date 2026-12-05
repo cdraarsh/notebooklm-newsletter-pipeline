@@ -17,7 +17,7 @@ Local output defaults to:
 - `.newsletter/newsletter.lock` — exclusive active-run lock
 - `.newsletter/media/newsletter-YYYY-MM-DD.{m4a,mp3,mp4}` — generated media
 
-The hourly runner only starts from 10:00 through 21:59 local time and records at most one successful run per newsletter date unless `--force` is used. An empty Gmail search fails safely so the next hourly attempt can retry. Calendar dates, filenames, logs, and history all use the newsletter date, not UTC.
+The hourly runner only starts from 10:00 through 21:59 local time and records at most one successful run per newsletter date unless `--force` is used. An empty Gmail search, a failed source import, a missing summary, or an email delivery error leaves the date eligible for another attempt. A failed media download never publishes a previous file as the current run's output. Calendar dates, filenames, logs, and history all use the newsletter date, not UTC.
 
 ### Stop-and-read warnings
 
@@ -193,7 +193,7 @@ mkdir -p ~/.gmail-mcp
 chmod 700 ~/.gmail-mcp
 # Move the downloaded file using your file manager or an explicit path.
 chmod 600 ~/.gmail-mcp/gcp-oauth.keys.json
-npx @gongrzhe/server-gmail-autoauth-mcp@1.1.11 auth
+node scripts/gmail-auth.mjs
 chmod 600 ~/.gmail-mcp/credentials.json
 ```
 
@@ -203,10 +203,10 @@ Native Windows PowerShell equivalent:
 New-Item -ItemType Directory -Force "$HOME\.gmail-mcp"
 icacls "$HOME\.gmail-mcp" /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F"
 Move-Item "$HOME\Downloads\YOUR_DOWNLOADED_FILE.json" "$HOME\.gmail-mcp\gcp-oauth.keys.json"
-npx @gongrzhe/server-gmail-autoauth-mcp@1.1.11 auth
+node scripts/gmail-auth.mjs
 ```
 
-The auth server opens a browser and needs local port 3000. Stop any dashboard or other process using that port first. Run it only on the same trusted machine/user that will run the pipeline, keep the OS firewall enabled, and do not expose or forward port 3000: the archived package does not validate OAuth `state`. The resulting refresh token is stored at `~/.gmail-mcp/credentials.json` (or `$HOME\.gmail-mcp\credentials.json` on Windows).
+The helper prints a Google consent URL. Open it in a browser on the same machine, check the Google account, and approve read and send access to Gmail. The helper uses a temporary loopback port and verifies both OAuth state and the PKCE challenge. The resulting refresh token is stored at `~/.gmail-mcp/credentials.json` (or `$HOME\.gmail-mcp\credentials.json` on Windows).
 
 Verify that a refresh token was saved without printing its value:
 
@@ -214,20 +214,20 @@ Verify that a refresh token was saved without printing its value:
 node -e "const fs=require('node:fs'),path=require('node:path'),os=require('node:os');const p=path.join(os.homedir(),'.gmail-mcp','credentials.json');const c=JSON.parse(fs.readFileSync(p,'utf8'));if(!c.refresh_token)throw new Error('Missing refresh token: revoke the grant and authenticate again');console.log('Gmail refresh token present')"
 ```
 
-This handoff does not support public or remote/headless Gmail callbacks. Use WSL2 with a local Windows browser or complete setup on an interactive machine; stop if the browser cannot reach the same machine's loopback callback. The package was archived in March 2026, so this repository pins `1.1.11`; review that maintenance risk before granting a production mailbox.
+This handoff does not support public or remote/headless Gmail callbacks. Use WSL2 with a local Windows browser or complete setup on an interactive machine; stop if the browser cannot reach the same machine's loopback callback. This repository still pins the archived Gmail MCP package at `1.1.11` for search, read and send. The local helper handles OAuth consent separately with read and send scopes.
 
 Renew/switch/revoke:
 
-1. Revoke the existing app grant under Google Account → Security → Third-party access. This is required even for renewal because the archived client does not force a fresh consent grant and may otherwise save no refresh token.
+1. Revoke the existing app grant under Google Account → Security → Third-party access before switching accounts or removing access.
 2. Delete only `~/.gmail-mcp/credentials.json` (or its Windows equivalent).
-3. Rerun the pinned auth command, inspect the signed-in account before consent, run the non-printing refresh-token check above, then run `npm run newsletter:check`.
+3. Rerun `node scripts/gmail-auth.mjs`, inspect the signed-in account before consent, run the non-printing refresh-token check above, then run `npm run newsletter:check`.
 
 **Stage 5 checkpoint**
 
 - Expected: auth reports success and `~/.gmail-mcp/credentials.json` exists without its value being printed.
 - State: the OAuth client and token are in `~/.gmail-mcp/`, preferably mode 600 on Unix.
 - Pass: the authorized account owns the test label and may send mail to the test recipient.
-- Fix: free port 3000, confirm the consent-screen test user and Gmail API, delete the failed credentials file, then rerun auth.
+- Fix: confirm the OAuth client is a Desktop app, the consent-screen test user is configured, and Gmail API access is enabled. Then rerun the helper.
 - Stop: do not perform a send test until the read-only check in Stage 7 passes.
 
 ## 6. Required `.env` configuration
@@ -451,7 +451,7 @@ All schedulers invoke the same command:
 node /absolute/path/to/repository/scripts/newsletter-runner.mjs --scheduled
 ```
 
-The runner itself rejects invocations outside 10:00–21:59, holds `.newsletter/newsletter.lock`, removes dead or malformed locks, and skips a date that already has a successful history stamp. A live lock is never removed based on age, and `--force` does not bypass it.
+The runner itself rejects invocations outside 10:00–21:59, holds `.newsletter/newsletter.lock`, removes valid locks whose owner process is dead, and skips a date that already has a successful history stamp. A live lock is never removed based on age, and `--force` does not bypass it.
 
 Use absolute paths resolved with `command -v node`, `command -v nlm`, `command -v npx`, and optionally `command -v rclone`. The job must run as the same user who completed every OAuth flow, with that user's `HOME`, `PATH`, repository working directory, and token-store permissions.
 
@@ -602,7 +602,7 @@ Only after all nine checks pass, activate recurring execution:
 
 - Failed runs receive a failure history stamp and may be retried normally after repair. Successful dates require `--force` for a rerun.
 - An active lock is never bypassed. Confirm the recorded PID is dead or wait; stale/dead locks are removed automatically.
-- If a stale lock's PID has been reused by an unrelated process, first verify that no newsletter runner exists, then delete only the configured `newsletter.lock` file. The runner deliberately prefers a manual recovery over risking a concurrent notebook reset.
+- An unreadable lock, a reused PID, or an interrupted lock change may require manual recovery. Stop the scheduler and dashboard, then verify that no newsletter runner is active. Remove the affected `newsletter.lock` or `newsletter.lock.acquiring` file from the configured state directory before restarting.
 - Back up `.env` only through an encrypted local backup. Generated `.newsletter/` state can be recreated and should not be treated as a credential backup.
 - Do not back up or transfer OAuth tokens through Git. Reauthenticate on a replacement machine.
 - For account switching, revoke/delete the old service's local cache first, authenticate the new account, repeat read-only checks, then repeat a disposable write test.

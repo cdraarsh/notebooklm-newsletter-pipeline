@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
-import { execFileSync } from "child_process";
-import { resolve } from "path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { execFileSync } from "node:child_process";
+import { lstatSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import {
   ROOT_DIR,
   MAX_NEWSLETTERS_PER_DAY,
@@ -20,10 +21,6 @@ import {
   renderMarkdownToSafeHtml,
   getNewsletterDateInfo,
 } from "./newsletter-common.mjs";
-
-loadRootEnv();
-const config = parsePipelineConfig(process.env);
-assertRequiredPipelineConfig(config);
 
 function parseArgs(argv) {
   const options = { today: false, check: false, date: "" };
@@ -193,10 +190,7 @@ ${summaryHtml
 </body></html>`;
 }
 
-function deleteNotebookSources(notebookId) {
-  if (!config.notebookResetConfirmed) {
-    throw new Error("Notebook reset is not confirmed.");
-  }
+function deleteNotebookSources(notebookId, nlm) {
   const existingIds = nlm(["source", "list", notebookId, "--quiet"])
     .split("\n")
     .filter(Boolean);
@@ -212,10 +206,7 @@ function deleteNotebookSources(notebookId) {
   }
 }
 
-function deleteAllArtifacts(notebookId) {
-  if (!config.notebookResetConfirmed) {
-    throw new Error("Notebook reset is not confirmed.");
-  }
+function deleteAllArtifacts(notebookId, nlm) {
   const artifacts = JSON.parse(nlm(["studio", "status", notebookId, "--json"]));
   if (!Array.isArray(artifacts) || artifacts.length === 0) return;
   logMessage(`[pipeline] Deleting ${artifacts.length} old artifact(s)...`);
@@ -230,7 +221,8 @@ function deleteAllArtifacts(notebookId) {
   }
 }
 
-async function waitForArtifact(notebookId, artifactId, timeoutMs = 1_800_000) {
+async function waitForArtifact(notebookId, artifactId, nlm, wait) {
+  const timeoutMs = 1_800_000;
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
     const payload = JSON.parse(
@@ -250,7 +242,7 @@ async function waitForArtifact(notebookId, artifactId, timeoutMs = 1_800_000) {
     logMessage(
       `[pipeline] Waiting for artifact ${artifactId}... (${status || "pending"})`,
     );
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 15_000));
+    await wait(15_000);
   }
   throw new Error(
     `Artifact ${artifactId} did not complete within ${timeoutMs / 1000}s.`,
@@ -258,6 +250,10 @@ async function waitForArtifact(notebookId, artifactId, timeoutMs = 1_800_000) {
 }
 
 async function connectMcp(command, args) {
+  const [{ Client }, { StdioClientTransport }] = await Promise.all([
+    import("@modelcontextprotocol/sdk/client/index.js"),
+    import("@modelcontextprotocol/sdk/client/stdio.js"),
+  ]);
   const transport = new StdioClientTransport({
     command,
     args,
@@ -284,7 +280,7 @@ async function callTool(client, name, args, timeoutMs = 120_000) {
   }
 }
 
-function uploadToDrive(localPath, remoteName) {
+function uploadToDrive(config, localPath, remoteName, runRclone) {
   const destination = `${config.driveRemote}:${config.driveFolder}/${remoteName}`;
   logMessage(`[drive] Uploading ${remoteName}...`);
   runRclone(["copyto", localPath, destination]);
@@ -293,57 +289,58 @@ function uploadToDrive(localPath, remoteName) {
   return link;
 }
 
-async function generateAudioAndVideo(notebookId, newsletterDate) {
-  ensureDir(config.audioDir);
-  let audioPath = null;
-  let videoPath = null;
+async function generateMedia(kind, config, newsletterDate, nlm, wait) {
+  const extension = kind === "audio" ? ".m4a" : ".mp4";
+  const name = mediaBaseName(newsletterDate, extension);
+  logMessage(`[pipeline] Generating ${kind}...`);
 
   try {
-    deleteAllArtifacts(notebookId);
+    const artifact = JSON.parse(
+      nlm([kind, "create", config.notebookId, "--confirm", "--json"], 600_000),
+    );
+    const artifactId = artifact.artifact_id || artifact.id;
+    if (!artifactId) {
+      throw new Error(`NotebookLM returned no ${kind} artifact ID.`);
+    }
+    await waitForArtifact(config.notebookId, artifactId, nlm, wait);
+    const stagingDir = mkdtempSync(resolve(config.audioDir, ".download-"));
+    try {
+      const stagingPath = resolve(stagingDir, name);
+      nlm(
+        [
+          "download",
+          kind,
+          config.notebookId,
+          "--id",
+          artifactId,
+          "-o",
+          stagingPath,
+        ],
+        600_000,
+      );
+      const file = lstatSync(stagingPath);
+      if (!file.isFile() || file.size === 0) {
+        throw new Error("NotebookLM did not download a nonempty media file.");
+      }
+      const finalPath = resolve(config.audioDir, name);
+      renameSync(stagingPath, finalPath);
+      return finalPath;
+    } finally {
+      rmSync(stagingDir, { recursive: true, force: true });
+    }
   } catch (error) {
-    console.error("[pipeline] Artifact cleanup failed:", error.message);
+    console.error(`[pipeline] ${kind} failed:`, error.message);
+    return null;
   }
-
-  logMessage("[pipeline] Generating audio...");
-  try {
-    const audio = JSON.parse(
-      nlm(["audio", "create", notebookId, "--confirm", "--json"], 600_000),
-    );
-    const artifactId = audio.artifact_id || audio.id;
-    if (!artifactId)
-      throw new Error("NotebookLM returned no audio artifact ID.");
-    await waitForArtifact(notebookId, artifactId);
-    audioPath = resolve(config.audioDir, mediaBaseName(newsletterDate, ".m4a"));
-    nlm(
-      ["download", "audio", notebookId, "--id", artifactId, "-o", audioPath],
-      600_000,
-    );
-  } catch (error) {
-    console.error("[pipeline] Audio failed:", error.message);
-  }
-
-  logMessage("[pipeline] Generating video...");
-  try {
-    const video = JSON.parse(
-      nlm(["video", "create", notebookId, "--confirm", "--json"], 600_000),
-    );
-    const artifactId = video.artifact_id || video.id;
-    if (!artifactId)
-      throw new Error("NotebookLM returned no video artifact ID.");
-    await waitForArtifact(notebookId, artifactId);
-    videoPath = resolve(config.audioDir, mediaBaseName(newsletterDate, ".mp4"));
-    nlm(
-      ["download", "video", notebookId, "--id", artifactId, "-o", videoPath],
-      600_000,
-    );
-  } catch (error) {
-    console.error("[pipeline] Video failed:", error.message);
-  }
-
-  return { audioPath, videoPath };
 }
 
-async function checkAuthentication(dateInfo) {
+async function checkAuthentication(
+  dateInfo,
+  config,
+  nlm,
+  connectMcp,
+  runRclone,
+) {
   logMessage("[check] Verifying NotebookLM authentication...");
   nlm(["login", "--check"]);
   nlm(["notebook", "get", config.notebookId, "--json"]);
@@ -379,8 +376,17 @@ async function checkAuthentication(dateInfo) {
   logMessage("[check] All configured authentication checks passed.");
 }
 
-async function main() {
-  const options = parseArgs(process.argv.slice(2));
+export async function runPipeline(
+  config,
+  options,
+  {
+    notebook = nlm,
+    openClient = connectMcp,
+    driveCommand = runRclone,
+    wait = delay,
+  } = {},
+) {
+  assertRequiredPipelineConfig(config);
   const dateInfo = getNewsletterDateInfo({
     today: options.today,
     date: options.date || undefined,
@@ -389,7 +395,13 @@ async function main() {
 
   for (const warning of config.warnings) console.error(`[config] ${warning}`);
   if (options.check) {
-    await checkAuthentication(dateInfo);
+    await checkAuthentication(
+      dateInfo,
+      config,
+      notebook,
+      openClient,
+      driveCommand,
+    );
     return;
   }
 
@@ -401,7 +413,7 @@ async function main() {
 
   let gmail;
   try {
-    gmail = await connectMcp(config.gmailCommand, config.gmailArgs);
+    gmail = await openClient(config.gmailCommand, config.gmailArgs);
 
     const searchResult = await callTool(gmail, "search_emails", {
       query: `${gmailLabelQuery(config.gmailLabel)} after:${dateInfo.queryAfter} before:${dateInfo.queryBefore}`,
@@ -426,51 +438,32 @@ async function main() {
       });
     }
 
-    deleteNotebookSources(config.notebookId);
+    if (bodies.some(({ body }) => !body.trim())) {
+      throw new Error(
+        "Gmail returned an empty newsletter body. No digest was sent.",
+      );
+    }
+    deleteNotebookSources(config.notebookId, notebook);
 
-    let addedSources = 0;
     for (const [index, { subject, body, rawBody }] of bodies.entries()) {
-      if (!body) continue;
       const articleUrl = isHollowBody(body) ? extractArticleUrl(rawBody) : null;
       logMessage(
         `[pipeline] Adding source ${index + 1}/${bodies.length}${articleUrl ? " (url)" : ""}`,
       );
-      try {
-        if (articleUrl) {
-          nlm(
-            ["source", "add", config.notebookId, "--url", articleUrl, "--wait"],
-            700_000,
-          );
-        } else {
-          nlm(
-            [
-              "source",
-              "add",
-              config.notebookId,
-              "--text",
-              body,
-              "--title",
-              subject,
-              "--wait",
-            ],
-            700_000,
-          );
-        }
-        addedSources += 1;
-      } catch (error) {
-        console.error(
-          `[pipeline] Failed to add source ${index + 1}:`,
-          error.message,
-        );
-      }
+      const source =
+        articleUrl === null
+          ? ["--text", body, "--title", subject]
+          : ["--url", articleUrl];
+      notebook(
+        ["source", "add", config.notebookId, ...source, "--wait"],
+        700_000,
+      );
     }
-    if (addedSources === 0)
-      throw new Error("No newsletter sources could be added to NotebookLM.");
 
     let summary = "";
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        const raw = nlm(
+        const raw = notebook(
           [
             "notebook",
             "query",
@@ -480,12 +473,11 @@ async function main() {
           ],
           300_000,
         );
-        try {
-          const parsed = JSON.parse(raw);
-          summary = parsed.answer || parsed.response || raw;
-        } catch {
-          summary = raw;
-        }
+        const parsed = JSON.parse(raw);
+        summary = [parsed?.answer, parsed?.response]
+          .find((value) => typeof value === "string" && value.trim())
+          ?.trim();
+        if (!summary) throw new Error("NotebookLM returned no usable summary.");
         break;
       } catch (error) {
         console.error(
@@ -494,29 +486,45 @@ async function main() {
         );
         if (attempt < 3) {
           logMessage("[pipeline] Waiting 30s for indexing...");
-          await new Promise((resolvePromise) =>
-            setTimeout(resolvePromise, 30_000),
-          );
+          await wait(30_000);
         }
       }
     }
 
     if (!summary) {
-      summary =
-        "Summary could not be generated. Check the dedicated notebook directly.";
+      throw new Error(
+        "NotebookLM summary failed after three attempts. No digest was sent.",
+      );
     }
 
-    const { audioPath, videoPath } = await generateAudioAndVideo(
-      config.notebookId,
+    try {
+      deleteAllArtifacts(config.notebookId, notebook);
+    } catch (error) {
+      console.error("[pipeline] Artifact cleanup failed:", error.message);
+    }
+    const audioPath = await generateMedia(
+      "audio",
+      config,
       newsletterDate,
+      notebook,
+      wait,
+    );
+    const videoPath = await generateMedia(
+      "video",
+      config,
+      newsletterDate,
+      notebook,
+      wait,
     );
 
     let audioLink = null;
     if (audioPath && config.driveEnabled) {
       try {
         audioLink = uploadToDrive(
+          config,
           audioPath,
           mediaBaseName(newsletterDate, ".m4a"),
+          driveCommand,
         );
       } catch (error) {
         console.error("[pipeline] Drive upload failed:", error.message);
@@ -527,7 +535,7 @@ async function main() {
     if (videoPath && config.youtubeEnabled) {
       let youtube;
       try {
-        youtube = await connectMcp(config.youtubeCommand, config.youtubeArgs);
+        youtube = await openClient(config.youtubeCommand, config.youtubeArgs);
         const uploadResult = await callTool(
           youtube,
           "upload_video",
@@ -592,7 +600,20 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error("[pipeline] FATAL:", error);
-  process.exit(1);
-});
+async function main() {
+  loadRootEnv();
+  await runPipeline(
+    parsePipelineConfig(process.env),
+    parseArgs(process.argv.slice(2)),
+  );
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  main().catch((error) => {
+    console.error("[pipeline] FATAL:", error);
+    process.exitCode = 1;
+  });
+}
