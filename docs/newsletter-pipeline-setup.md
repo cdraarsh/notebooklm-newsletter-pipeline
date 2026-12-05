@@ -50,7 +50,7 @@ Use one Google account throughout unless separation is intentional. For every br
 
 ## 2. Platform prerequisites
 
-Use Node.js 20.9 or newer (current LTS recommended), Git, and a Chrome/Chromium-family browser. Confirm:
+Use Node.js 24 for the setup and verification steps, plus Git and a Chrome/Chromium-family browser. The application runtime floor is Node.js 20.9, but the coverage flags in the quality check require Node.js 22.8 or later. Confirm:
 
 ```bash
 node --version
@@ -89,8 +89,8 @@ Clone the standalone repository, then install both applications:
 ```bash
 git clone https://github.com/cdraarsh/notebooklm-newsletter-pipeline.git
 cd notebooklm-newsletter-pipeline
-npm install
-npm --prefix web install
+npm ci
+npm --prefix web ci
 cp .env.example .env
 ```
 
