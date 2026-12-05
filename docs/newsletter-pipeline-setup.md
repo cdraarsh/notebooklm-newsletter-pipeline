@@ -14,6 +14,7 @@ Follow the stages in order. Do not schedule the pipeline until the acceptance ru
 - [Verify a core-only run](#7-controlled-core-only-test)
 - [Start the local dashboard](#10-local-dashboard)
 - [Schedule runs](#11-hourly-scheduler)
+- [Resolve an uncertain delivery](#resolve-an-uncertain-delivery)
 - [Recover or remove a setup](#13-daily-operations-recovery-and-removal)
 
 ## 1. Architecture, accounts, and safety
@@ -27,7 +28,7 @@ Local output defaults to:
 - `.newsletter/newsletter.lock` — exclusive active-run lock
 - `.newsletter/media/newsletter-YYYY-MM-DD.{m4a,mp3,mp4}` — generated media
 
-The hourly runner only starts from 10:00 through 21:59 local time and records at most one successful run per newsletter date unless `--force` is used. An empty Gmail search, a failed source import, a missing summary, or an email delivery error leaves the date eligible for another attempt. A failed media download never publishes a previous file as the current run's output. The configured Gmail MCP search returns up to 500 messages, and the runner fails at that ceiling because it cannot page through the results. Use a narrower Gmail label if you reach it. Calendar dates, filenames, logs, and history all use the newsletter date, not UTC.
+The hourly runner only starts from 10:00 through 21:59 local time and records at most one successful run per newsletter date unless `--force` is used. An empty Gmail search, a failed source import, or a missing summary leaves the date eligible for another attempt. An unconfirmed email submission pauses retries for that date. A failed media download never publishes a previous file as the current run's output. The configured Gmail MCP search returns up to 500 messages, and the runner fails at that ceiling because it cannot page through the results. Use a narrower Gmail label if you reach it. Calendar dates, filenames, logs, and history all use the newsletter date, not UTC.
 
 ### Stop-and-read warnings
 
@@ -88,7 +89,7 @@ Native Windows is supported by the Node runner. Install Node.js, Git, Python/`uv
 
 - Expected: the version commands succeed in the same terminal/user account that will own the scheduler.
 - State: installed tools are on that user's `PATH`.
-- Pass: `node --version` is at least 20.9 and a browser can open local callback URLs.
+- Pass: `node --version` reports version 24 and a browser can open local callback URLs.
 - Fix: correct `PATH`, restart the terminal, and rerun the commands.
 - Stop: do not authenticate from one OS/user and schedule from another.
 
@@ -437,13 +438,7 @@ npm run newsletter:dashboard
 
 Open `http://127.0.0.1:3000`. The server's hard-coded `127.0.0.1` bind is the security boundary; request-header checks are defense in depth, not authentication. The app rejects forwarded/proxied requests and same-origin headers are required for mutations. The settings editor returns and patches only allowlisted newsletter settings, validates core values, preserves comments/unknown `.env` entries, and never returns OAuth tokens or arbitrary process environment values. Media serving accepts only generated newsletter filenames that resolve to regular, non-symlink files inside `AUDIO_DIR` and supports browser range requests.
 
-The dashboard needs persistent local filesystem and process access, so it is not deployable to Vercel as written. If future work introduces Vercel, first upgrade the installed CLI from 53.3.1 to the current release:
-
-```bash
-npm i -g vercel@latest
-# or
-pnpm add -g vercel@latest
-```
+The dashboard uses this computer’s filesystem and starts a local process. Use the loopback address on the machine where the scheduler runs.
 
 **Stage 10 checkpoint**
 
@@ -461,7 +456,7 @@ All schedulers invoke the same command:
 node /absolute/path/to/repository/scripts/newsletter-runner.mjs --scheduled
 ```
 
-The runner itself rejects invocations outside 10:00–21:59, holds `.newsletter/newsletter.lock`, removes valid locks only after both the runner and any registered worker have exited, and skips a date that already has a successful history stamp. A live lock is never removed based on age, and `--force` does not bypass it. A failed forced rerun is visible in the logs and preserves any earlier success for that date. A provider timeout or a process exit after Gmail accepts the message can leave delivery uncertain. Check Gmail Sent for the dated subject before a manual retry so you can avoid a duplicate.
+The runner itself rejects invocations outside 10:00–21:59, holds `.newsletter/newsletter.lock`, removes valid locks only after both the runner and any registered worker have exited, and skips a date that already has a successful history stamp. A live lock is never removed based on age, and `--force` does not bypass it. A failed forced rerun is visible in the logs and preserves any earlier success for that date. When Gmail returns no confirmation, the runner holds further sends for that date until an operator confirms the outcome.
 
 Use absolute paths resolved with `command -v node`, `command -v nlm`, `command -v npx`, and optionally `command -v rclone`. The job must run as the same user who completed every OAuth flow, with that user's `HOME`, `PATH`, repository working directory, and token-store permissions.
 
@@ -566,6 +561,14 @@ A common failure is that interactive auth works while the background job has a d
 - Pass: user, `HOME`, `PATH`, working directory, date/time zone, and credential paths match the manual run.
 - Fix: correct the service/task context and rerun `--check`; never copy tokens into the repository to work around it.
 - Stop: keep recurring execution disabled until both this check and Stage 12 pass.
+
+### Resolve an uncertain delivery
+
+The runner writes a local delivery record before submitting an email. If Gmail accepts the message but the confirmation is lost, that record stops scheduled and forced sends for the same date.
+
+1. In Gmail Sent, look up the dated subject `Newsletter Digest - YYYY-MM-DD` and confirm the intended recipients.
+2. If Gmail sent it, run `npm run newsletter -- --confirm-sent`. If you verified it was never sent, run `npm run newsletter -- --confirm-unsent`.
+3. These commands target yesterday by default. Add `--today` for today’s digest. Confirmation itself never sends mail. After confirming an unsent digest, run the normal command again or wait for the scheduler.
 
 ## 12. End-to-end acceptance
 

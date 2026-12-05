@@ -7,29 +7,52 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ROOT_DIR,
+  clearDeliveryState,
   createExclusiveLock,
   ensureDir,
   isPidRunning,
   loadNewsletterConfig,
   loadRootEnv,
   newsletterDate,
+  readDeliveryState,
   readHistoryEntry,
   readLock,
   redactSensitiveText,
   registerLockWorker,
   withinScheduledWindow,
+  writeDeliveryState,
   writeHistoryEntry,
 } from "./newsletter-common.mjs";
 
 export function parseRunnerArgs(argv) {
-  const allowed = new Set(["--today", "--force", "--scheduled", "--check"]);
+  const allowed = new Set([
+    "--today",
+    "--force",
+    "--scheduled",
+    "--check",
+    "--confirm-sent",
+    "--confirm-unsent",
+  ]);
   const unknown = argv.find((arg) => !allowed.has(arg));
   if (unknown) throw new Error(`Unknown argument: ${unknown}`);
+  const reconciliations = argv.filter(
+    (arg) => arg === "--confirm-sent" || arg === "--confirm-unsent",
+  );
+  if (
+    reconciliations.length > 1 ||
+    (reconciliations.length &&
+      argv.some((arg) => ["--force", "--scheduled", "--check"].includes(arg)))
+  ) {
+    throw new Error(
+      "Use only one delivery confirmation flag, optionally with --today.",
+    );
+  }
   return {
     today: argv.includes("--today"),
     force: argv.includes("--force"),
     scheduled: argv.includes("--scheduled"),
     check: argv.includes("--check"),
+    reconcile: reconciliations[0] || null,
   };
 }
 
@@ -132,6 +155,15 @@ export function executePipeline({ date, check, env, logFile, registerWorker }) {
   });
 }
 
+function markComplete(historyDir, date, forced = false) {
+  writeHistoryEntry(historyDir, date, {
+    status: "done",
+    success: true,
+    forced,
+    completedAt: new Date().toISOString(),
+  });
+}
+
 export async function runNewsletter({
   env = process.env,
   now = new Date(),
@@ -161,6 +193,37 @@ export async function runNewsletter({
   try {
     const prior = readHistoryEntry(config.historyDir, date);
     previouslyCompleted = prior?.status === "done" || prior?.success === true;
+    if (!options.check) {
+      const delivery = readDeliveryState(config.historyDir, date);
+      if (options.reconcile) {
+        if (delivery !== "sending")
+          throw new Error("There is no uncertain delivery for this date.");
+        if (options.reconcile === "--confirm-sent") {
+          writeDeliveryState(config.historyDir, date, "confirmed");
+          if (!previouslyCompleted) markComplete(config.historyDir, date);
+        } else {
+          clearDeliveryState(config.historyDir, date);
+        }
+        appendLog(
+          config.logFile,
+          date,
+          `Operator recorded ${options.reconcile.slice(10)} delivery.`,
+        );
+        return { status: "reconciled", date, exitCode: 0 };
+      }
+      if (delivery === "sending") {
+        appendLog(
+          config.logFile,
+          date,
+          "Delivery is uncertain. Check Gmail Sent and confirm the result before retrying.",
+        );
+        return { status: "delivery-uncertain", date, exitCode: 1 };
+      }
+      if (delivery === "confirmed" && !previouslyCompleted) {
+        markComplete(config.historyDir, date);
+        previouslyCompleted = true;
+      }
+    }
     if (!options.check && !options.force && previouslyCompleted) {
       appendLog(config.logFile, date, "Already completed; skipping.");
       return { status: "already-done", date, exitCode: 0 };
@@ -202,12 +265,7 @@ export async function runNewsletter({
       return { status: "checked", date, exitCode: 0 };
     }
 
-    writeHistoryEntry(config.historyDir, date, {
-      status: "done",
-      success: true,
-      forced: options.force,
-      completedAt: new Date().toISOString(),
-    });
+    markComplete(config.historyDir, date, options.force);
     appendLog(config.logFile, date, "Completed successfully.");
     return { status: "done", date, exitCode: 0 };
   } catch (error) {
@@ -230,6 +288,11 @@ async function main() {
   const env = loadRootEnv();
   const options = parseRunnerArgs(process.argv.slice(2));
   const result = await runNewsletter({ env, options });
+  if (result.status === "delivery-uncertain") {
+    console.error(
+      `[runner] Delivery for ${result.date} is uncertain. Check Gmail Sent and follow the setup guide.`,
+    );
+  }
   if (result.exitCode) process.exitCode = result.exitCode;
 }
 

@@ -14,12 +14,12 @@ import {
   ensureDir,
   escapeHtml,
   gmailLabelQuery,
-  loadRootEnv,
   mediaBaseName,
   parsePipelineConfig,
   redactCommandArgs,
   renderMarkdownToSafeHtml,
   getNewsletterDateInfo,
+  writeDeliveryState,
 } from "./newsletter-common.mjs";
 
 function parseArgs(argv) {
@@ -592,6 +592,7 @@ export async function runPipeline(
         : "Video: not configured or generation failed",
     ].join("\n");
 
+    writeDeliveryState(config.historyDir, newsletterDate, "sending");
     const receipt = await callTool(gmail, "send_email", {
       to: config.recipients,
       subject: `Newsletter Digest - ${newsletterDate}`,
@@ -611,6 +612,7 @@ export async function runPipeline(
         "Gmail did not confirm delivery. Check Sent before a manual retry.",
       );
     }
+    writeDeliveryState(config.historyDir, newsletterDate, "confirmed");
     logMessage("[pipeline] Done.");
   } finally {
     await gmail?.close().catch(() => {});
@@ -618,23 +620,25 @@ export async function runPipeline(
 }
 
 async function main() {
-  if (process.channel) {
-    // The runner records this process in its lock before allowing provider work.
-    await new Promise((accept, reject) => {
-      const orphaned = () =>
-        reject(new Error("The newsletter runner stopped before startup."));
-      process.once("disconnect", orphaned);
-      process.once("message", (message) => {
-        process.off("disconnect", orphaned);
-        if (message === "start") accept();
-        else
-          reject(
-            new Error("The newsletter worker did not receive a start signal."),
-          );
-      });
-    });
+  if (!process.connected) {
+    throw new Error(
+      "Start the newsletter pipeline through the newsletter runner.",
+    );
   }
-  loadRootEnv();
+  // The runner registers this process in its lock before allowing provider work.
+  await new Promise((accept, reject) => {
+    const orphaned = () =>
+      reject(new Error("The newsletter runner stopped before startup."));
+    process.once("disconnect", orphaned);
+    process.once("message", (message) => {
+      process.off("disconnect", orphaned);
+      if (message === "start") accept();
+      else
+        reject(
+          new Error("The newsletter worker did not receive a start signal."),
+        );
+    });
+  });
   await runPipeline(
     parsePipelineConfig(process.env),
     parseArgs(process.argv.slice(2)),

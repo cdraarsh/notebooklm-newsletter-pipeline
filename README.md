@@ -28,7 +28,7 @@ npm ci
 node --test --test-name-pattern="builds and delivers a digest" tests/newsletter-pipeline.test.mjs
 ```
 
-The test exercises the scheduler, source import, summary parsing, digest formatting and success history with simulated Gmail and NotebookLM responses. It checks the email against a [captured HTML digest](docs/example-digest.html) made from two fictional newsletters. Open the HTML file locally to see the email layout.
+The test exercises the scheduler, source import, summary parsing, digest formatting and success history with a fixture mailbox and a fixed NotebookLM summary. It checks the email against a [captured HTML digest](docs/example-digest.html) made from two fictional newsletters. Open the HTML file locally to see the email layout.
 
 One excerpt from the digest:
 
@@ -55,7 +55,7 @@ Follow the [setup and authentication guide](docs/newsletter-pipeline-setup.md) t
 
 The dashboard binds to loopback and has no login. Keep it on the local computer and avoid exposing it through a LAN address, tunnel, reverse proxy or public deployment.
 
-The pipeline depends on unofficial NotebookLM interfaces and a pinned archived Gmail MCP package. The date stays eligible for retry if source intake, summary generation or email delivery fails. Provider changes can interrupt runs. Recheck authentication after upgrades or account changes.
+The pipeline depends on unofficial NotebookLM interfaces and a pinned archived Gmail MCP package. The scheduler retries failures before email submission. It holds uncertain delivery attempts for [manual confirmation](docs/newsletter-pipeline-setup.md#resolve-an-uncertain-delivery) to prevent duplicate digests. Provider changes can interrupt runs. Recheck authentication after upgrades or account changes.
 
 ## License
 

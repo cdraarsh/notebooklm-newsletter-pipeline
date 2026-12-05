@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
@@ -279,6 +280,33 @@ export function writeHistoryEntry(historyDir, date, entry) {
     newsletterDate: date,
     ...entry,
   });
+}
+
+function deliveryPath(historyDir, date) {
+  return join(historyDir, `${date}.delivery.json`);
+}
+
+export function readDeliveryState(historyDir, date) {
+  try {
+    const { status } = JSON.parse(
+      readFileSync(deliveryPath(historyDir, date), "utf8"),
+    );
+    if (status === "sending" || status === "confirmed") return status;
+    throw new Error("Unrecognized delivery status.");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw new Error(
+      "The local delivery record is unreadable. Check Gmail Sent before retrying.",
+    );
+  }
+}
+
+export function writeDeliveryState(historyDir, date, status) {
+  writeAtomicJson(deliveryPath(historyDir, date), { status });
+}
+
+export function clearDeliveryState(historyDir, date) {
+  rmSync(deliveryPath(historyDir, date), { force: true });
 }
 
 export function listHistoryEntries(historyDir) {

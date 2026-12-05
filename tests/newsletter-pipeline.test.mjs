@@ -49,6 +49,7 @@ function fixture(t, overrides = {}) {
     emptySummary: false,
     failedDownload: false,
     gmailFailure: null,
+    lostSendReceipt: false,
   };
   const fixtureMail = {
     one: {
@@ -84,6 +85,8 @@ function fixture(t, overrides = {}) {
           };
         case "send_email":
           messages.push(args);
+          if (state.lostSendReceipt)
+            throw new Error("Fixture delivery response lost.");
           return {
             content: [{ text: "Email sent successfully with ID: example-id" }],
           };
@@ -126,9 +129,9 @@ function fixture(t, overrides = {}) {
         throw new Error(`Unexpected test command ${resource} ${action}`);
     }
   }
-  const options = parseRunnerArgs(["--scheduled"]);
-  const run = () =>
-    runNewsletter({
+  const run = (flags = ["--scheduled"]) => {
+    const options = parseRunnerArgs(flags);
+    return runNewsletter({
       env,
       now: new Date(2026, 6, 24, 12),
       options,
@@ -149,6 +152,7 @@ function fixture(t, overrides = {}) {
         return 0;
       },
     });
+  };
   return { config, commands, messages, state, run, uploads, sources };
 }
 
@@ -232,4 +236,44 @@ test("rejects text-returned Gmail errors without stamping successful delivery", 
     if (operation !== "send_email")
       assert.ok(!f.commands.includes("source delete"));
   }
+});
+
+test("holds an ambiguous submission until the operator verifies Gmail Sent", async (t) => {
+  const f = fixture(t);
+  f.state.lostSendReceipt = true;
+  assert.equal((await f.run()).status, "failed");
+  assert.equal(f.messages.length, 1);
+
+  f.state.lostSendReceipt = false;
+  assert.equal((await f.run()).status, "delivery-uncertain");
+  assert.equal((await f.run(["--force"])).status, "delivery-uncertain");
+  assert.equal(f.messages.length, 1);
+
+  assert.equal((await f.run(["--confirm-sent"])).status, "reconciled");
+  assert.equal(readHistoryEntry(f.config.historyDir, date).success, true);
+  assert.equal((await f.run()).status, "already-done");
+  assert.equal(f.messages.length, 1);
+});
+
+test("backfills a confirmed submission after an interrupted runner history write", async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.run()).status, "done");
+  rmSync(join(f.config.historyDir, `${date}.json`));
+
+  assert.equal((await f.run()).status, "already-done");
+  assert.equal(readHistoryEntry(f.config.historyDir, date).success, true);
+  assert.equal(f.messages.length, 1);
+});
+
+test("allows a retry after the operator verifies there was no delivery", async (t) => {
+  const f = fixture(t);
+  f.state.gmailFailure = "send_email";
+  assert.equal((await f.run()).status, "failed");
+  assert.equal((await f.run()).status, "delivery-uncertain");
+  assert.equal(f.messages.length, 0);
+
+  f.state.gmailFailure = null;
+  assert.equal((await f.run(["--confirm-unsent"])).status, "reconciled");
+  assert.equal((await f.run()).status, "done");
+  assert.equal(f.messages.length, 1);
 });

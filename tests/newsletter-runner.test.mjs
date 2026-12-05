@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   parseRunnerArgs,
@@ -32,6 +33,7 @@ test("parses supported runner flags and rejects unknown arguments", () => {
     force: true,
     scheduled: true,
     check: false,
+    reconcile: null,
   });
   assert.throws(() => parseRunnerArgs(["--unknown"]), /Unknown argument/);
 });
@@ -389,4 +391,21 @@ test("rejects stale-owner recovery until the registered worker exits", async () 
     /already running/,
   );
   assert.equal(JSON.parse(readFileSync(lock, "utf8")).workerPid, process.pid);
+});
+
+test("the worker rejects startup without its runner IPC channel", async () => {
+  const worker = fileURLToPath(
+    new URL("../scripts/daily-newsletter-pipeline.mjs", import.meta.url),
+  );
+  const child = spawn(process.execPath, [worker, "--check"], {
+    stdio: ["ignore", "ignore", "pipe"],
+    env: { PATH: process.env.PATH },
+  });
+  let diagnostic = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    diagnostic += chunk;
+  });
+  assert.equal((await once(child, "close"))[0], 1);
+  assert.match(diagnostic, /through the newsletter runner/);
 });
