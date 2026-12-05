@@ -134,7 +134,7 @@ function parseEmailBody(raw) {
   const bodyStart = text.indexOf("\n\n");
   return {
     subject: text.match(/^Subject: (.+)$/m)?.[1] || "Newsletter",
-    body: bodyStart > -1 ? text.slice(bodyStart + 2) : text,
+    body: bodyStart > -1 ? text.slice(bodyStart + 2) : "",
   };
 }
 
@@ -272,7 +272,13 @@ async function callTool(client, name, args, timeoutMs = 120_000) {
   });
   if (result.isError) throw new Error(`${name} failed.`);
   const text = result.content?.[0]?.text;
-  if (!text) return result.content;
+  if (typeof text !== "string") {
+    if (["search_emails", "read_email", "send_email"].includes(name)) {
+      throw new Error(`${name} returned no Gmail response.`);
+    }
+    return result.content;
+  }
+  if (/^\s*Error:/i.test(text)) throw new Error(`${name} failed.`);
   try {
     return JSON.parse(text);
   } catch {
@@ -586,7 +592,7 @@ export async function runPipeline(
         : "Video: not configured or generation failed",
     ].join("\n");
 
-    await callTool(gmail, "send_email", {
+    const receipt = await callTool(gmail, "send_email", {
       to: config.recipients,
       subject: `Newsletter Digest - ${newsletterDate}`,
       body: plainBody,
@@ -594,6 +600,17 @@ export async function runPipeline(
       mimeType: "multipart/alternative",
     });
 
+    const providerConfirmed = /^Email sent successfully with ID:\s*\S+/i.test(
+      receipt?._raw || "",
+    );
+    const customConfirmed =
+      receipt?.sent === true ||
+      (typeof receipt?.id === "string" && receipt.id.trim().length > 0);
+    if (!providerConfirmed && !customConfirmed) {
+      throw new Error(
+        "Gmail did not confirm delivery. Check Sent before a manual retry.",
+      );
+    }
     logMessage("[pipeline] Done.");
   } finally {
     await gmail?.close().catch(() => {});
@@ -601,6 +618,22 @@ export async function runPipeline(
 }
 
 async function main() {
+  if (process.channel) {
+    // The runner records this process in its lock before allowing provider work.
+    await new Promise((accept, reject) => {
+      const orphaned = () =>
+        reject(new Error("The newsletter runner stopped before startup."));
+      process.once("disconnect", orphaned);
+      process.once("message", (message) => {
+        process.off("disconnect", orphaned);
+        if (message === "start") accept();
+        else
+          reject(
+            new Error("The newsletter worker did not receive a start signal."),
+          );
+      });
+    });
+  }
   loadRootEnv();
   await runPipeline(
     parsePipelineConfig(process.env),
@@ -612,8 +645,12 @@ if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  main().catch((error) => {
-    console.error("[pipeline] FATAL:", error);
-    process.exitCode = 1;
-  });
+  main()
+    .catch((error) => {
+      console.error("[pipeline] FATAL:", error);
+      process.exitCode = 1;
+    })
+    .finally(() => {
+      if (process.connected) process.disconnect();
+    });
 }

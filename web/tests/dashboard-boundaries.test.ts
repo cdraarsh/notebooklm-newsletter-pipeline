@@ -61,6 +61,10 @@ test("dashboard settings reject committable state and OAuth paths", () => {
   };
   assert.doesNotThrow(() => validatePipelineEnv(valid));
   assert.throws(
+    () => validatePipelineEnv({ ...valid, GMAIL_MCP_COMMAND: "   " }),
+    /GMAIL_MCP_COMMAND/,
+  );
+  assert.throws(
     () =>
       validatePipelineEnv({
         ...valid,

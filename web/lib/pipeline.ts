@@ -205,6 +205,19 @@ function isPidRunning(pid: number) {
   }
 }
 
+interface PipelineLock {
+  pid?: number;
+  workerPid?: number;
+  date?: string;
+}
+
+function isLockActive(lock: PipelineLock | null) {
+  return Boolean(
+    (lock?.pid && isPidRunning(lock.pid)) ||
+    (lock?.workerPid && isPidRunning(lock.workerPid)),
+  );
+}
+
 export function assertLocalRequest(request: Request) {
   if (request.headers.has("forwarded"))
     throw new Error("Proxied dashboard requests are forbidden.");
@@ -295,8 +308,8 @@ function historyFiles() {
 
 export function getPipelineState(): StatusResult {
   const paths = getStatePaths();
-  const lock = readJsonFile<{ pid?: number; date?: string }>(paths.lockFile);
-  const active = Boolean(lock?.pid && isPidRunning(lock.pid));
+  const lock = readJsonFile<PipelineLock>(paths.lockFile);
+  const active = isLockActive(lock);
   const latestFile = historyFiles()[0];
   const date =
     active && lock?.date
@@ -363,10 +376,10 @@ export function triggerPipeline(flags: string[] = []) {
   if (flags.some((flag) => !allowed.has(flag)))
     return { pid: 0, error: "Invalid pipeline flag" };
 
-  const lock = readJsonFile<{ pid?: number }>(getStatePaths().lockFile);
+  const lock = readJsonFile<PipelineLock>(getStatePaths().lockFile);
   if (
     (runningProcess?.pid && isPidRunning(runningProcess.pid)) ||
-    (lock?.pid && isPidRunning(lock.pid))
+    isLockActive(lock)
   ) {
     return { pid: 0, error: "Pipeline already running" };
   }
@@ -483,9 +496,12 @@ export function validatePipelineEnv(env: Record<string, string>) {
   }
   if (
     env.NOTEBOOK_RESET_CONFIRMED === "true" &&
-    env.NOTEBOOK_RESET_NOTEBOOK_ID !== notebookId
+    (env.NOTEBOOK_RESET_NOTEBOOK_ID || "").trim() !== notebookId
   ) {
     throw new Error("NOTEBOOK_RESET_NOTEBOOK_ID must match NOTEBOOK_URL.");
+  }
+  if (!(env.GMAIL_MCP_COMMAND || "npx").trim()) {
+    throw new Error("GMAIL_MCP_COMMAND cannot be empty.");
   }
   const gmailLabel = (env.GMAIL_LABELS || "newsletters").trim();
   if (!gmailLabel || gmailLabel.length > 100 || /[\0\r\n]/.test(gmailLabel)) {

@@ -263,16 +263,22 @@ export function readHistoryEntry(historyDir, date) {
   }
 }
 
+function writeAtomicJson(destination, payload) {
+  const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  renameSync(temporary, destination);
+}
+
 export function writeHistoryEntry(historyDir, date, entry) {
   ensureDir(historyDir);
-  const destination = stampPath(historyDir, date);
-  const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(
-    temporary,
-    `${JSON.stringify({ date, newsletterDate: date, ...entry }, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o600 },
-  );
-  renameSync(temporary, destination);
+  writeAtomicJson(stampPath(historyDir, date), {
+    date,
+    newsletterDate: date,
+    ...entry,
+  });
 }
 
 export function listHistoryEntries(historyDir) {
@@ -470,6 +476,14 @@ export function createExclusiveLock(lockFile, payload) {
   } finally {
     closeSync(descriptor);
   }
+}
+
+export function registerLockWorker(lockFile, token, workerPid) {
+  const lock = readLock(lockFile);
+  if (lock?.token !== token) {
+    throw new Error("Lost the newsletter lock before worker startup.");
+  }
+  writeAtomicJson(lockFile, { ...lock, workerPid });
 }
 
 export function isPidRunning(pid) {

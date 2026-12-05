@@ -43,14 +43,28 @@ function fixture(t, overrides = {}) {
   const messages = [];
   const commands = [];
   const uploads = [];
+  const sources = [];
   const state = {
     sourceFailure: false,
     emptySummary: false,
     failedDownload: false,
+    gmailFailure: null,
   };
-  const names = { one: "City Desk", two: "Studio Notes" };
+  const fixtureMail = {
+    one: {
+      title: "City Desk",
+      body: "City Desk will publish its event calendar every Friday.",
+    },
+    two: {
+      title: "Studio Notes",
+      body: "Studio Notes shared a checklist for caption review.",
+    },
+  };
   const openClient = async () => ({
     async callTool({ name, arguments: args }) {
+      if (state.gmailFailure === name) {
+        return { content: [{ text: "Error: Fixture Gmail failure." }] };
+      }
       switch (name) {
         case "search_emails":
           return {
@@ -64,13 +78,15 @@ function fixture(t, overrides = {}) {
           return {
             content: [
               {
-                text: `Subject: ${names[args.messageId]}\n\nFictional example newsletter.`,
+                text: `Subject: ${fixtureMail[args.messageId].title}\n\n${fixtureMail[args.messageId].body}`,
               },
             ],
           };
         case "send_email":
           messages.push(args);
-          return { content: [{ text: '{"sent":true}' }] };
+          return {
+            content: [{ text: "Email sent successfully with ID: example-id" }],
+          };
         default:
           throw new Error(`Unexpected test tool ${name}`);
       }
@@ -86,6 +102,7 @@ function fixture(t, overrides = {}) {
       case "source delete":
         return "";
       case "source add":
+        sources.push(args[args.indexOf("--text") + 1]);
         if (state.sourceFailure && args.includes("Studio Notes")) {
           throw new Error("Fixture source import failed.");
         }
@@ -132,7 +149,7 @@ function fixture(t, overrides = {}) {
         return 0;
       },
     });
-  return { config, commands, messages, state, run, uploads };
+  return { config, commands, messages, state, run, uploads, sources };
 }
 
 test("builds and delivers a digest to a fixture mailbox and records success", async (t) => {
@@ -141,6 +158,10 @@ test("builds and delivers a digest to a fixture mailbox and records success", as
 
   assert.equal(result.status, "done");
   assert.equal(f.messages.length, 1);
+  assert.deepEqual(f.sources, [
+    "City Desk will publish its event calendar every Friday.",
+    "Studio Notes shared a checklist for caption review.",
+  ]);
   const [message] = f.messages;
   assert.deepEqual(message.to, ["reader@example.com"]);
   assert.equal(message.subject, `Newsletter Digest - ${date}`);
@@ -199,4 +220,16 @@ test("retains previous media when a new download fails before publication", asyn
   assert.deepEqual(f.uploads, []);
   assert.equal(readFileSync(oldMedia, "utf8"), "old complete media");
   assert.deepEqual(readdirSync(f.config.audioDir), [`newsletter-${date}.m4a`]);
+});
+
+test("rejects text-returned Gmail errors without stamping successful delivery", async (t) => {
+  for (const operation of ["search_emails", "read_email", "send_email"]) {
+    const f = fixture(t);
+    f.state.gmailFailure = operation;
+    assert.equal((await f.run()).status, "failed");
+    assert.equal(f.messages.length, 0);
+    assert.equal(readHistoryEntry(f.config.historyDir, date).success, false);
+    if (operation !== "send_email")
+      assert.ok(!f.commands.includes("source delete"));
+  }
 });

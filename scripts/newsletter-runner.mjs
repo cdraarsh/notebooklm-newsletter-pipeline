@@ -16,6 +16,7 @@ import {
   readHistoryEntry,
   readLock,
   redactSensitiveText,
+  registerLockWorker,
   withinScheduledWindow,
   writeHistoryEntry,
 } from "./newsletter-common.mjs";
@@ -62,7 +63,7 @@ function acquireLock(lockFile, date, now) {
 
   try {
     const prior = readLock(lockFile);
-    if (prior && isPidRunning(prior.pid)) {
+    if (prior && (isPidRunning(prior.pid) || isPidRunning(prior.workerPid))) {
       throw new Error(
         `Newsletter pipeline is already running for ${prior.date || "another date"}.`,
       );
@@ -93,7 +94,7 @@ function releaseLock(lockFile, token) {
   if (readLock(lockFile)?.token === token) rmSync(lockFile, { force: true });
 }
 
-export function executePipeline({ date, check, env, logFile }) {
+export function executePipeline({ date, check, env, logFile, registerWorker }) {
   const script = resolve(ROOT_DIR, "scripts/daily-newsletter-pipeline.mjs");
   const args = [script, "--date", date, ...(check ? ["--check"] : [])];
   return new Promise((resolvePromise, reject) => {
@@ -101,7 +102,7 @@ export function executePipeline({ date, check, env, logFile }) {
       cwd: ROOT_DIR,
       env,
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     child.stdout.on("data", (chunk) => {
       const safeChunk = redactSensitiveText(chunk);
@@ -115,6 +116,19 @@ export function executePipeline({ date, check, env, logFile }) {
     });
     child.once("error", reject);
     child.once("close", (code) => resolvePromise(code ?? 1));
+    if (!child.pid) return;
+    try {
+      registerWorker(child.pid);
+      child.send("start", (error) => {
+        if (error) {
+          child.kill();
+          reject(error);
+        }
+      });
+    } catch (error) {
+      child.kill();
+      reject(error);
+    }
   });
 }
 
@@ -143,13 +157,11 @@ export async function runNewsletter({
   }
   const date = newsletterDate(now, options.today);
   const lock = acquireLock(config.lockFile, date, now);
+  let previouslyCompleted = false;
   try {
     const prior = readHistoryEntry(config.historyDir, date);
-    if (
-      !options.check &&
-      !options.force &&
-      (prior?.status === "done" || prior?.success === true)
-    ) {
+    previouslyCompleted = prior?.status === "done" || prior?.success === true;
+    if (!options.check && !options.force && previouslyCompleted) {
       appendLog(config.logFile, date, "Already completed; skipping.");
       return { status: "already-done", date, exitCode: 0 };
     }
@@ -169,9 +181,11 @@ export async function runNewsletter({
       check: options.check,
       env,
       logFile: config.logFile,
+      registerWorker: (pid) =>
+        registerLockWorker(config.lockFile, lock.token, pid),
     });
     if (exitCode !== 0) {
-      if (!options.check) {
+      if (!options.check && !previouslyCompleted) {
         writeHistoryEntry(config.historyDir, date, {
           status: "failed",
           success: false,
@@ -197,7 +211,7 @@ export async function runNewsletter({
     appendLog(config.logFile, date, "Completed successfully.");
     return { status: "done", date, exitCode: 0 };
   } catch (error) {
-    if (!options.check) {
+    if (!options.check && !previouslyCompleted) {
       writeHistoryEntry(config.historyDir, date, {
         status: "failed",
         success: false,

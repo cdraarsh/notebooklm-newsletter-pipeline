@@ -6,6 +6,16 @@ This is the handoff for the complete local workflow:
 
 Follow the stages in order. Do not schedule the pipeline until the acceptance run in Stage 12 passes.
 
+## Quick navigation
+
+- [Install from the lockfiles](#3-install-the-repository)
+- [Set up the dedicated NotebookLM notebook](#4-dedicated-notebooklm-notebook-and-nlm-authentication)
+- [Authorize Gmail](#5-gmail-label-and-oauth)
+- [Verify a core-only run](#7-controlled-core-only-test)
+- [Start the local dashboard](#10-local-dashboard)
+- [Schedule runs](#11-hourly-scheduler)
+- [Recover or remove a setup](#13-daily-operations-recovery-and-removal)
+
 ## 1. Architecture, accounts, and safety
 
 The pipeline reads messages for one local newsletter date, clears one dedicated NotebookLM notebook, adds those messages as sources, asks NotebookLM for a summary, attempts audio and video generation, and sends the digest through Gmail. Drive audio links and YouTube video uploads are optional; an optional-integration failure is logged but does not prevent the email.
@@ -17,7 +27,7 @@ Local output defaults to:
 - `.newsletter/newsletter.lock` — exclusive active-run lock
 - `.newsletter/media/newsletter-YYYY-MM-DD.{m4a,mp3,mp4}` — generated media
 
-The hourly runner only starts from 10:00 through 21:59 local time and records at most one successful run per newsletter date unless `--force` is used. An empty Gmail search, a failed source import, a missing summary, or an email delivery error leaves the date eligible for another attempt. A failed media download never publishes a previous file as the current run's output. Calendar dates, filenames, logs, and history all use the newsletter date, not UTC.
+The hourly runner only starts from 10:00 through 21:59 local time and records at most one successful run per newsletter date unless `--force` is used. An empty Gmail search, a failed source import, a missing summary, or an email delivery error leaves the date eligible for another attempt. A failed media download never publishes a previous file as the current run's output. The configured Gmail MCP search returns up to 500 messages, and the runner fails at that ceiling because it cannot page through the results. Use a narrower Gmail label if you reach it. Calendar dates, filenames, logs, and history all use the newsletter date, not UTC.
 
 ### Stop-and-read warnings
 
@@ -451,7 +461,7 @@ All schedulers invoke the same command:
 node /absolute/path/to/repository/scripts/newsletter-runner.mjs --scheduled
 ```
 
-The runner itself rejects invocations outside 10:00–21:59, holds `.newsletter/newsletter.lock`, removes valid locks whose owner process is dead, and skips a date that already has a successful history stamp. A live lock is never removed based on age, and `--force` does not bypass it.
+The runner itself rejects invocations outside 10:00–21:59, holds `.newsletter/newsletter.lock`, removes valid locks only after both the runner and any registered worker have exited, and skips a date that already has a successful history stamp. A live lock is never removed based on age, and `--force` does not bypass it. A failed forced rerun is visible in the logs and preserves any earlier success for that date. A provider timeout or a process exit after Gmail accepts the message can leave delivery uncertain. Check Gmail Sent for the dated subject before a manual retry so you can avoid a duplicate.
 
 Use absolute paths resolved with `command -v node`, `command -v nlm`, `command -v npx`, and optionally `command -v rclone`. The job must run as the same user who completed every OAuth flow, with that user's `HOME`, `PATH`, repository working directory, and token-store permissions.
 
@@ -602,7 +612,7 @@ Only after all nine checks pass, activate recurring execution:
 
 - Failed runs receive a failure history stamp and may be retried normally after repair. Successful dates require `--force` for a rerun.
 - An active lock is never bypassed. Confirm the recorded PID is dead or wait; stale/dead locks are removed automatically.
-- An unreadable lock, a reused PID, or an interrupted lock change may require manual recovery. Stop the scheduler and dashboard, then verify that no newsletter runner is active. Remove the affected `newsletter.lock` or `newsletter.lock.acquiring` file from the configured state directory before restarting.
+- An unreadable lock, a reused PID, or an interrupted lock change may require manual recovery. Stop the scheduler and dashboard, then verify that neither the newsletter runner nor its pipeline worker is active. Remove the affected `newsletter.lock` or `newsletter.lock.acquiring` file from the configured state directory before restarting.
 - Back up `.env` only through an encrypted local backup. Generated `.newsletter/` state can be recreated and should not be treated as a credential backup.
 - Do not back up or transfer OAuth tokens through Git. Reauthenticate on a replacement machine.
 - For account switching, revoke/delete the old service's local cache first, authenticate the new account, repeat read-only checks, then repeat a disposable write test.

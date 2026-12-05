@@ -8,6 +8,15 @@ Turn a Gmail label into a scheduled email digest. Check run status and generated
 - **Provider integrations** — Gmail MCP supplies search and email tools. The independently maintained [NotebookLM CLI](https://github.com/jacob-bd/notebooklm-mcp-cli) controls NotebookLM. Drive via rclone and YouTube OAuth are optional.
 - **Dashboard** — Next.js and TypeScript display status, logs and run history on the same computer.
 
+```mermaid
+flowchart LR
+    gmail["Gmail label"] --> runner["Scheduled runner"]
+    runner --> notebook["NotebookLM"]
+    notebook --> digest["Email digest"]
+    runner --> state["Run history and media"]
+    state --> dashboard["Local dashboard"]
+```
+
 ## Try a scheduled digest without credentials
 
 Use Node.js 24 and install the dependencies from the committed lockfile:
@@ -26,7 +35,7 @@ One excerpt from the digest:
 > The fictional City Desk newsletter publishes a Friday event calendar.  
 > The fictional Studio Notes newsletter outlines a checklist for caption review.
 
-Install the dashboard dependencies with `npm --prefix web ci` to run the full checks or start the dashboard.
+Install the dashboard dependencies with `npm --prefix web ci` to run the full checks or start the dashboard. The dashboard shows the date and last run outcome. The digest itself is delivered by email.
 
 Run `npm run check` to check formatting, lint both applications, run tests with coverage thresholds and build the dashboard. The tests cover date handling, run locks, retry behavior and dashboard request boundaries. Use the controlled test in the [setup guide](docs/newsletter-pipeline-setup.md#7-controlled-core-only-test) to verify your own Google integration.
 

@@ -345,3 +345,48 @@ test(
     assert.equal((await contender()).status, "already-done");
   },
 );
+
+test("a failed forced rerun preserves the earlier confirmed delivery", async () => {
+  const stateDir = tempState();
+  const env = makeEnv(stateDir);
+  const now = new Date(2026, 6, 24, 12);
+  const run = (flags, execute) =>
+    runNewsletter({
+      env,
+      now,
+      options: parseRunnerArgs(flags),
+      execute,
+    });
+
+  assert.equal((await run([], async () => 0)).status, "done");
+  assert.equal((await run(["--force"], async () => 1)).status, "failed");
+  const scheduled = await run(["--scheduled"], async () =>
+    assert.fail("Already delivered."),
+  );
+  assert.equal(scheduled.status, "already-done");
+});
+
+test("rejects stale-owner recovery until the registered worker exits", async () => {
+  const stateDir = tempState();
+  const env = makeEnv(stateDir);
+  const lock = join(stateDir, "newsletter.lock");
+  writeFileSync(
+    lock,
+    JSON.stringify({
+      pid: 99999999,
+      workerPid: process.pid,
+      token: "worker-fixture",
+      startedAt: "2020-01-01T00:00:00.000Z",
+      date: "2026-07-23",
+    }),
+  );
+  await assert.rejects(
+    runNewsletter({
+      env,
+      now: new Date(2026, 6, 24, 12),
+      execute: async () => assert.fail("The previous worker is still active."),
+    }),
+    /already running/,
+  );
+  assert.equal(JSON.parse(readFileSync(lock, "utf8")).workerPid, process.pid);
+});
