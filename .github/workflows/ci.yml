@@ -1,0 +1,109 @@
+name: Credential-free checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NEXT_TELEMETRY_DISABLED: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - run: npm ci
+      - run: npm --prefix web ci
+      - run: npm run check
+      - name: Smoke test the production dashboard
+        working-directory: web
+        shell: bash
+        run: |
+          export NEWSLETTER_STATE_DIR
+          NEWSLETTER_STATE_DIR="$(mktemp -d)"
+          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3100 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; rm -f ../.env' EXIT
+          for attempt in {1..15}; do
+            if curl -fsS http://127.0.0.1:3100/api/status -o /tmp/newsletter-status.json; then
+              break
+            fi
+            sleep 1
+          done
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const status = JSON.parse(readFileSync("/tmp/newsletter-status.json", "utf8"));
+            assert.equal(status.state, "pending");
+            assert.match(status.date, /^\d{4}-\d{2}-\d{2}$/);
+            console.log("Dashboard status returned a pending run.");
+          '
+          mkdir -p "$NEWSLETTER_STATE_DIR/history" "$NEWSLETTER_STATE_DIR/logs"
+          printf '%s\n' '{"date":"2026-07-23","status":"done","success":true}' > "$NEWSLETTER_STATE_DIR/history/2026-07-23.json"
+          printf '%s\n' '[fixture] Processed two fictional newsletter sources.' '[fixture] Digest recorded in the test mailbox.' > "$NEWSLETTER_STATE_DIR/logs/newsletter.log"
+          curl -fsS http://127.0.0.1:3100/api/status -o /tmp/newsletter-status.json
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const status = JSON.parse(readFileSync("/tmp/newsletter-status.json", "utf8"));
+            assert.equal(status.state, "done");
+            assert.equal(status.date, "2026-07-23");
+            assert.match(status.logTail, /fictional newsletter sources/);
+            console.log("Dashboard status returned the completed fixture and its log.");
+          '
+          curl -fsS http://127.0.0.1:3100/ -o /dev/null
+          cp ../.env.example ../.env
+          curl -fsS http://127.0.0.1:3100/api/settings -o "$NEWSLETTER_STATE_DIR/settings.json"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync, writeFileSync } from "node:fs";
+            const file = process.argv[1];
+            const settings = JSON.parse(readFileSync(file, "utf8"));
+            assert.equal(settings.RECIPIENT_EMAIL, "you@example.com");
+            assert.ok(JSON.parse(settings.GMAIL_MCP_ARGS_JSON).length);
+            settings.GMAIL_LABELS = "fixture # daily";
+            writeFileSync(file, JSON.stringify(settings));
+          ' "$NEWSLETTER_STATE_DIR/settings.json"
+          curl -fsS -X PUT http://127.0.0.1:3100/api/settings \
+            -H 'Origin: http://127.0.0.1:3100' -H 'Content-Type: application/json' \
+            --data-binary "@$NEWSLETTER_STATE_DIR/settings.json" -o /dev/null
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { loadRootEnv } from "../scripts/newsletter-common.mjs";
+            const settings = loadRootEnv({});
+            assert.equal(settings.GMAIL_LABELS, "fixture # daily");
+            assert.ok(JSON.parse(settings.GMAIL_MCP_ARGS_JSON).length);
+            console.log("Dashboard settings saved without changing the runner Gmail arguments.");
+          '
+          rm ../.env
+          if [[ "${GITHUB_REF_NAME:-}" == "portfolio/newsletter-presentation" ]] && command -v google-chrome >/dev/null; then
+            if google-chrome --headless --disable-gpu --no-sandbox --disable-dev-shm-usage \
+              --user-data-dir="$NEWSLETTER_STATE_DIR/chrome" --window-size=1120,540 \
+              --virtual-time-budget=4500 --screenshot=/tmp/newsletter-dashboard.png \
+              http://127.0.0.1:3100/ >/dev/null 2>&1; then
+              sha256sum /tmp/newsletter-dashboard.png | sed 's/^/DEMO_DIGEST /'
+              base64 -w 0 /tmp/newsletter-dashboard.png | fold -w 5000 | sed 's/^/DEMO_PNG:/'
+              printf '\n'
+            fi
+          fi
+      - name: Audit production dependencies
+        if: always()
+        shell: bash
+        run: |
+          root_audit=0
+          npm audit --omit=dev --audit-level=high || root_audit=$?
+          dashboard_audit=0
+          npm --prefix web audit --omit=dev --audit-level=high || dashboard_audit=$?
+          (( root_audit == 0 && dashboard_audit == 0 ))

@@ -1,34 +1,58 @@
 #!/usr/bin/env node
 
-import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ROOT_DIR,
+  clearDeliveryState,
   createExclusiveLock,
   ensureDir,
   isPidRunning,
   loadNewsletterConfig,
   loadRootEnv,
   newsletterDate,
+  readDeliveryState,
   readHistoryEntry,
   readLock,
   redactSensitiveText,
+  registerLockWorker,
   withinScheduledWindow,
+  writeDeliveryState,
   writeHistoryEntry,
 } from "./newsletter-common.mjs";
 
 export function parseRunnerArgs(argv) {
-  const allowed = new Set(["--today", "--force", "--scheduled", "--check"]);
+  const allowed = new Set([
+    "--today",
+    "--force",
+    "--scheduled",
+    "--check",
+    "--confirm-sent",
+    "--confirm-unsent",
+  ]);
   const unknown = argv.find((arg) => !allowed.has(arg));
   if (unknown) throw new Error(`Unknown argument: ${unknown}`);
+  const reconciliations = argv.filter(
+    (arg) => arg === "--confirm-sent" || arg === "--confirm-unsent",
+  );
+  if (
+    reconciliations.length > 1 ||
+    (reconciliations.length &&
+      argv.some((arg) => ["--force", "--scheduled", "--check"].includes(arg)))
+  ) {
+    throw new Error(
+      "Use only one delivery confirmation flag, optionally with --today.",
+    );
+  }
   return {
     today: argv.includes("--today"),
     force: argv.includes("--force"),
     scheduled: argv.includes("--scheduled"),
     check: argv.includes("--check"),
+    reconcile: reconciliations[0] || null,
   };
 }
 
@@ -41,46 +65,59 @@ function appendLog(logFile, date, message) {
   );
 }
 
-function lockIsStale(lock, now) {
-  if (!lock?.pid || !lock?.startedAt || !lock?.token) return true;
-  const startedAt = Date.parse(lock.startedAt);
-  if (!Number.isFinite(startedAt) || startedAt > now.getTime()) return true;
-  // ponytail: PID-only is the portable identity check; after rare PID reuse, verify no runner and remove the lock manually.
-  return !isPidRunning(lock.pid);
-}
-
 function acquireLock(lockFile, date, now) {
   const token = randomUUID();
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      createExclusiveLock(lockFile, {
-        pid: process.pid,
-        token,
-        date,
-        startedAt: now.toISOString(),
-      });
-      return { token, removedStale: attempt > 0 };
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
-      const before = existsSync(lockFile) ? readFileSync(lockFile, "utf8") : "";
-      const lock = readLock(lockFile);
-      if (!lockIsStale(lock, now)) {
+  const payload = {
+    pid: process.pid,
+    token,
+    date,
+    startedAt: now.toISOString(),
+  };
+  const acquisitionFile = `${lockFile}.acquiring`;
+
+  try {
+    createExclusiveLock(acquisitionFile, payload);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    throw new Error(
+      "Newsletter pipeline is already running or acquiring its lock. Check the setup guide if the acquisition file persists.",
+    );
+  }
+
+  try {
+    const prior = readLock(lockFile);
+    if (prior && (isPidRunning(prior.pid) || isPidRunning(prior.workerPid))) {
+      throw new Error(
+        `Newsletter pipeline is already running for ${prior.date || "another date"}.`,
+      );
+    }
+    const removedStale = existsSync(lockFile);
+    if (removedStale) {
+      // Fail closed on malformed locks or those left by an interrupted older runner.
+      if (
+        !Number.isInteger(prior?.pid) ||
+        prior.pid <= 0 ||
+        !prior.token ||
+        !Number.isFinite(Date.parse(prior.startedAt))
+      ) {
         throw new Error(
-          `Newsletter pipeline is already running for ${lock.date || "another date"}.`,
+          "Newsletter lock is unreadable. See the setup guide for manual recovery.",
         );
       }
-      const after = existsSync(lockFile) ? readFileSync(lockFile, "utf8") : "";
-      if (before === after) rmSync(lockFile, { force: true });
+      rmSync(lockFile);
     }
+    createExclusiveLock(lockFile, payload);
+    return { token, removedStale };
+  } finally {
+    rmSync(acquisitionFile);
   }
-  throw new Error("Could not acquire newsletter lock.");
 }
 
 function releaseLock(lockFile, token) {
   if (readLock(lockFile)?.token === token) rmSync(lockFile, { force: true });
 }
 
-export function executePipeline({ date, check, env, logFile }) {
+export function executePipeline({ date, check, env, logFile, registerWorker }) {
   const script = resolve(ROOT_DIR, "scripts/daily-newsletter-pipeline.mjs");
   const args = [script, "--date", date, ...(check ? ["--check"] : [])];
   return new Promise((resolvePromise, reject) => {
@@ -88,7 +125,7 @@ export function executePipeline({ date, check, env, logFile }) {
       cwd: ROOT_DIR,
       env,
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     child.stdout.on("data", (chunk) => {
       const safeChunk = redactSensitiveText(chunk);
@@ -102,6 +139,28 @@ export function executePipeline({ date, check, env, logFile }) {
     });
     child.once("error", reject);
     child.once("close", (code) => resolvePromise(code ?? 1));
+    if (!child.pid) return;
+    try {
+      registerWorker(child.pid);
+      child.send("start", (error) => {
+        if (error) {
+          child.kill();
+          reject(error);
+        }
+      });
+    } catch (error) {
+      child.kill();
+      reject(error);
+    }
+  });
+}
+
+function markComplete(historyDir, date, forced = false) {
+  writeHistoryEntry(historyDir, date, {
+    status: "done",
+    success: true,
+    forced,
+    completedAt: new Date().toISOString(),
   });
 }
 
@@ -129,35 +188,67 @@ export async function runNewsletter({
     ensureDir(path);
   }
   const date = newsletterDate(now, options.today);
-  const prior = readHistoryEntry(config.historyDir, date);
-  if (
-    !options.check &&
-    !options.force &&
-    (prior?.status === "done" || prior?.success === true)
-  ) {
-    appendLog(config.logFile, date, "Already completed; skipping.");
-    return { status: "already-done", date, exitCode: 0 };
-  }
-
   const lock = acquireLock(config.lockFile, date, now);
-  if (lock.removedStale) appendLog(config.logFile, date, "Removed stale lock.");
-  appendLog(
-    config.logFile,
-    date,
-    options.check
-      ? "Starting read-only authentication check."
-      : `Starting${options.force ? " forced" : ""}${options.scheduled ? " scheduled" : ""} run.`,
-  );
-
+  let previouslyCompleted = false;
   try {
+    const prior = readHistoryEntry(config.historyDir, date);
+    previouslyCompleted = prior?.status === "done" || prior?.success === true;
+    if (!options.check) {
+      const delivery = readDeliveryState(config.historyDir, date);
+      if (options.reconcile) {
+        if (delivery !== "sending")
+          throw new Error("There is no uncertain delivery for this date.");
+        if (options.reconcile === "--confirm-sent") {
+          writeDeliveryState(config.historyDir, date, "confirmed");
+          if (!previouslyCompleted) markComplete(config.historyDir, date);
+        } else {
+          clearDeliveryState(config.historyDir, date);
+        }
+        appendLog(
+          config.logFile,
+          date,
+          `Operator recorded ${options.reconcile.slice(10)} delivery.`,
+        );
+        return { status: "reconciled", date, exitCode: 0 };
+      }
+      if (delivery === "sending") {
+        appendLog(
+          config.logFile,
+          date,
+          "Delivery is uncertain. Check Gmail Sent and confirm the result before retrying.",
+        );
+        return { status: "delivery-uncertain", date, exitCode: 1 };
+      }
+      if (delivery === "confirmed" && !previouslyCompleted) {
+        markComplete(config.historyDir, date);
+        previouslyCompleted = true;
+      }
+    }
+    if (!options.check && !options.force && previouslyCompleted) {
+      appendLog(config.logFile, date, "Already completed; skipping.");
+      return { status: "already-done", date, exitCode: 0 };
+    }
+
+    if (lock.removedStale)
+      appendLog(config.logFile, date, "Removed stale lock.");
+    appendLog(
+      config.logFile,
+      date,
+      options.check
+        ? "Starting read-only authentication check."
+        : `Starting${options.force ? " forced" : ""}${options.scheduled ? " scheduled" : ""} run.`,
+    );
+
     const exitCode = await execute({
       date,
       check: options.check,
       env,
       logFile: config.logFile,
+      registerWorker: (pid) =>
+        registerLockWorker(config.lockFile, lock.token, pid),
     });
     if (exitCode !== 0) {
-      if (!options.check) {
+      if (!options.check && !previouslyCompleted) {
         writeHistoryEntry(config.historyDir, date, {
           status: "failed",
           success: false,
@@ -174,16 +265,11 @@ export async function runNewsletter({
       return { status: "checked", date, exitCode: 0 };
     }
 
-    writeHistoryEntry(config.historyDir, date, {
-      status: "done",
-      success: true,
-      forced: options.force,
-      completedAt: new Date().toISOString(),
-    });
+    markComplete(config.historyDir, date, options.force);
     appendLog(config.logFile, date, "Completed successfully.");
     return { status: "done", date, exitCode: 0 };
   } catch (error) {
-    if (!options.check) {
+    if (!options.check && !previouslyCompleted) {
       writeHistoryEntry(config.historyDir, date, {
         status: "failed",
         success: false,
@@ -202,6 +288,11 @@ async function main() {
   const env = loadRootEnv();
   const options = parseRunnerArgs(process.argv.slice(2));
   const result = await runNewsletter({ env, options });
+  if (result.status === "delivery-uncertain") {
+    console.error(
+      `[runner] Delivery for ${result.date} is uncertain. Check Gmail Sent and follow the setup guide.`,
+    );
+  }
   if (result.exitCode) process.exitCode = result.exitCode;
 }
 
