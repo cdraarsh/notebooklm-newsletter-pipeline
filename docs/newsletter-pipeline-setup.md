@@ -570,6 +570,8 @@ The runner writes a local delivery record before submitting an email. If Gmail a
 2. If Gmail sent it, run `npm run newsletter -- --confirm-sent`. If you verified it was never sent, run `npm run newsletter -- --confirm-unsent`.
 3. These commands target yesterday by default. Add `--today` for today’s digest. Confirmation itself never sends mail. After confirming an unsent digest, run the normal command again or wait for the scheduler.
 
+If the uncertain record is older than yesterday, check it against Gmail Sent for that date. The CLI only reconciles today and yesterday. Historical records remain local for reference, and the recurring scheduler has already moved to a newer date.
+
 ## 12. End-to-end acceptance
 
 Use a test label, test recipient, dedicated notebook, disposable Drive folder, and disposable unlisted YouTube upload.

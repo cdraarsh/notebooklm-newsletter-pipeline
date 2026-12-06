@@ -1,6 +1,6 @@
 # NotebookLM Newsletter Pipeline
 
-Turn a Gmail label into a scheduled email digest. Check run status and generated media from a local dashboard. The runner handles date selection, overlapping runs and retries, so recurring newsletters can be processed without manually copying each issue into NotebookLM.
+For readers who follow several newsletters in Gmail, this local pipeline turns one label into a scheduled email digest. Check run status and generated media from a local dashboard. The runner handles date selection, overlapping runs and retries, so recurring newsletters can be processed without manually copying each issue into NotebookLM.
 
 **Workflow** — Gmail label → dedicated NotebookLM notebook → summary and optional audio/video → digest email. Drive and YouTube publishing are opt-in.
 
@@ -34,6 +34,12 @@ One excerpt from the digest:
 
 > The fictional City Desk newsletter publishes a Friday event calendar.  
 > The fictional Studio Notes newsletter outlines a checklist for caption review.
+
+Run `node --test tests/newsletter-process.test.mjs` to exercise the real runner and worker in separate processes with a fixture Gmail MCP server and NotebookLM CLI. The test verifies one delivery to a fixture mailbox and a skipped second run.
+
+![Local dashboard with a completed fictional newsletter run](docs/dashboard-fixture.png)
+
+The capture shows the production dashboard populated with fictional run history and logs.
 
 Install the dashboard dependencies with `npm --prefix web ci` to run the full checks or start the dashboard. The dashboard shows the date and last run outcome. The digest itself is delivered by email.
 

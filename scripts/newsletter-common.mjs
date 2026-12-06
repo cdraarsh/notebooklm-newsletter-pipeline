@@ -357,38 +357,21 @@ export function parseEnvFile(content) {
   return parseDotenv(content);
 }
 
-function quoteEnvValue(value) {
-  return JSON.stringify(value);
+function quoteEnvValue(key, value) {
+  const representations = [`"${value}"`, `'${value}'`, `\`${value}\``, value];
+  const quoted = representations.find(
+    (candidate) => parseDotenv(`${key}=${candidate}`)[key] === value,
+  );
+  if (quoted === undefined) {
+    throw new Error(`${key} cannot be represented in the .env file.`);
+  }
+  return quoted;
 }
 
-function commentSuffix(rawValue) {
-  let quote = "";
-  let escaped = false;
-  for (let index = 0; index < rawValue.length; index += 1) {
-    const character = rawValue[index];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (character === "\\" && quote) {
-      escaped = true;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      quote = quote === character ? "" : quote || character;
-      continue;
-    }
-    if (
-      character === "#" &&
-      !quote &&
-      (index === 0 || /\s/.test(rawValue[index - 1]))
-    ) {
-      const whitespace = rawValue.slice(0, index).match(/\s*$/)?.[0] || "";
-      return `${whitespace}${rawValue.slice(index)}`;
-    }
-  }
-  return "";
-}
+// Match complete dotenv assignments so a line inside a quoted multiline value
+// is never mistaken for a separate setting. Capture comments outside the value.
+const ENV_ASSIGNMENT =
+  /^([ \t]*(?:export[ \t]+)?([\w.-]+)(?:[ \t]*=[ \t]*?|:[ \t]+?))([ \t]*'(?:\\'|[^'])*'|[ \t]*"(?:\\"|[^"])*"|[ \t]*`(?:\\`|[^`])*`|[^#\r\n]*?)?([ \t]*(?:#[^\r\n]*)?)$/gm;
 
 function validateEnvUpdate(key, value, allowed) {
   if (!allowed.has(key)) throw new Error(`${key} is not editable.`);
@@ -407,26 +390,48 @@ export function patchEnvFileContent(
   for (const [key, value] of Object.entries(updates))
     validateEnvUpdate(key, value, allowed);
 
-  const lines = content.split(/\r?\n/);
-  const lastIndex = new Map();
-  lines.forEach((line, index) => {
-    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
-    if (match) lastIndex.set(match[1], index);
+  const current = parseDotenv(content);
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const normalized = content.replace(/\r\n?/g, "\n");
+  const assignments = new Map();
+  for (const match of normalized.matchAll(ENV_ASSIGNMENT)) {
+    assignments.set(match[2], match);
+  }
+  const replacements = new Map();
+  const newAssignments = [];
+  for (const [key, value] of Object.entries(updates)) {
+    if (Object.hasOwn(current, key) && current[key] === value) continue;
+    const assignment = assignments.get(key);
+    const quoted = quoteEnvValue(key, value);
+    if (assignment) {
+      const [, prefix, , , suffix] = assignment;
+      replacements.set(assignment.index, `${prefix}${quoted}${suffix}`);
+    } else {
+      newAssignments.push(`${key}=${quoted}`);
+    }
+  }
+  if (!replacements.size && !newAssignments.length) return content;
+
+  let updated = normalized.replace(ENV_ASSIGNMENT, (line, ...groups) => {
+    const offset = groups.at(-2);
+    return replacements.get(offset) ?? line;
   });
-
-  for (const [key, value] of Object.entries(updates)) {
-    const index = lastIndex.get(key);
-    if (index === undefined) continue;
-    const match = /^(\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.*)$/.exec(lines[index]);
-    lines[index] =
-      `${match[1]}${quoteEnvValue(value)}${commentSuffix(match[2])}`;
+  if (newAssignments.length) {
+    if (updated && !updated.endsWith("\n")) updated += "\n";
+    updated += `${newAssignments.join("\n")}\n`;
   }
 
-  while (lines.at(-1) === "") lines.pop();
-  for (const [key, value] of Object.entries(updates)) {
-    if (!lastIndex.has(key)) lines.push(`${key}=${quoteEnvValue(value)}`);
+  const expected = { ...current, ...updates };
+  const actual = parseDotenv(updated);
+  if (
+    Object.keys(actual).length !== Object.keys(expected).length ||
+    Object.entries(expected).some(([key, value]) => actual[key] !== value)
+  ) {
+    throw new Error(
+      "The settings could not be saved without changing other .env values.",
+    );
   }
-  return `${lines.join("\n")}\n`;
+  return updated.replace(/\n/g, newline);
 }
 
 export const patchEnvText = patchEnvFileContent;

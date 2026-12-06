@@ -24,23 +24,13 @@ import {
 } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const EDITABLE_ENV_KEYS = Object.freeze([
-  "RECIPIENT_EMAIL",
-  "NOTEBOOK_URL",
-  "GMAIL_LABELS",
-  "NOTEBOOK_RESET_CONFIRMED",
-  "NOTEBOOK_RESET_NOTEBOOK_ID",
-  "NEWSLETTER_STATE_DIR",
-  "AUDIO_DIR",
-  "GMAIL_MCP_COMMAND",
-  "GMAIL_MCP_ARGS_JSON",
-  "RCLONE_REMOTE",
-  "DRIVE_FOLDER",
-  "YOUTUBE_MCP_COMMAND",
-  "YOUTUBE_CLIENT_SECRET_FILE",
-  "YOUTUBE_WORKING_DIR",
-  "YOUTUBE_CHANNEL_ID",
-]);
+import {
+  EDITABLE_ENV_KEYS,
+  parseEnvFile,
+  patchEnvFileContent,
+} from "../../scripts/newsletter-common.mjs";
+
+export { EDITABLE_ENV_KEYS };
 
 const SUPPORTED_MEDIA = new Map([
   [".m4a", "audio/mp4"],
@@ -75,56 +65,6 @@ function shiftDate(dateString: string, days: number) {
 
 function getScheduledDate() {
   return shiftDate(formatLocalDate(), -1);
-}
-
-function stripInlineComment(value: string) {
-  let quote = "";
-  let escaped = false;
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (character === "\\" && quote) {
-      escaped = true;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      quote = quote === character ? "" : quote || character;
-      continue;
-    }
-    if (
-      character === "#" &&
-      !quote &&
-      (index === 0 || /\s/.test(value[index - 1]))
-    ) {
-      return value.slice(0, index).trimEnd();
-    }
-  }
-  return value.trim();
-}
-
-function parseEnvFile(content: string) {
-  const result: Record<string, string> = {};
-  for (const line of content.split(/\r?\n/)) {
-    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!match) continue;
-    const key = match[1];
-    const raw = stripInlineComment(match[2]);
-    if (raw.startsWith('"') && raw.endsWith('"')) {
-      try {
-        result[key] = JSON.parse(raw) as string;
-      } catch {
-        result[key] = raw.slice(1, -1);
-      }
-    } else if (raw.startsWith("'") && raw.endsWith("'")) {
-      result[key] = raw.slice(1, -1);
-    } else {
-      result[key] = raw;
-    }
-  }
-  return result;
 }
 
 function readRootEnv() {
@@ -417,48 +357,10 @@ export function getHistory() {
   });
 }
 
-function commentSuffix(rawValue: string) {
-  const withoutComment = stripInlineComment(rawValue);
-  return rawValue.slice(withoutComment.length).match(/\s*#.*$/)?.[0] || "";
-}
-
-function patchEnvFileContent(content: string, updates: Record<string, string>) {
-  const allowed = new Set<string>(EDITABLE_ENV_KEYS);
-  for (const [key, value] of Object.entries(updates)) {
-    if (!allowed.has(key)) throw new Error(`${key} is not editable.`);
-    if (
-      typeof value !== "string" ||
-      value.length > 4096 ||
-      /[\0\r\n]/.test(value)
-    ) {
-      throw new Error(`${key} contains an invalid value.`);
-    }
-  }
-
-  const lines = content.split(/\r?\n/);
-  const lastIndex = new Map<string, number>();
-  lines.forEach((line, index) => {
-    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
-    if (match) lastIndex.set(match[1], index);
-  });
-
-  for (const [key, value] of Object.entries(updates)) {
-    const index = lastIndex.get(key);
-    if (index === undefined) continue;
-    const match = /^(\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.*)$/.exec(lines[index]);
-    if (match)
-      lines[index] =
-        `${match[1]}${JSON.stringify(value)}${commentSuffix(match[2])}`;
-  }
-  while (lines.at(-1) === "") lines.pop();
-  for (const [key, value] of Object.entries(updates)) {
-    if (!lastIndex.has(key)) lines.push(`${key}=${JSON.stringify(value)}`);
-  }
-  return `${lines.join("\n")}\n`;
-}
-
-export function readEnvFile() {
-  const parsed = readRootEnv();
+export function readEnvFile(path = envFile) {
+  const parsed = existsSync(path)
+    ? parseEnvFile(readFileSync(path, "utf8"))
+    : {};
   return Object.fromEntries(
     EDITABLE_ENV_KEYS.map((key) => [key, parsed[key] || ""]),
   );
@@ -520,16 +422,19 @@ export function validatePipelineEnv(env: Record<string, string>) {
   validateConfiguredPaths(env);
 }
 
-export function writeEnvFile(updates: Record<string, string>) {
-  const current = existsSync(envFile) ? readFileSync(envFile, "utf8") : "";
-  validatePipelineEnv({ ...readRootEnv(), ...updates });
-  const temporary = `${envFile}.${process.pid}.${randomUUID()}.tmp`;
-  const mode = existsSync(envFile) ? statSync(envFile).mode & 0o777 : 0o600;
-  writeFileSync(temporary, patchEnvFileContent(current, updates), {
+export function writeEnvFile(updates: Record<string, string>, path = envFile) {
+  const current = existsSync(path) ? readFileSync(path, "utf8") : "";
+  validatePipelineEnv({ ...parseEnvFile(current), ...updates });
+  const patched = patchEnvFileContent(current, updates);
+  if (patched === current) return;
+
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  const mode = existsSync(path) ? statSync(path).mode & 0o777 : 0o600;
+  writeFileSync(temporary, patched, {
     encoding: "utf8",
     mode,
   });
-  renameSync(temporary, envFile);
+  renameSync(temporary, path);
 }
 
 export async function resolveMediaFile(requestedSegments: string[]) {
