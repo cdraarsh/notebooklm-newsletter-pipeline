@@ -129,7 +129,9 @@ function getStatePaths() {
 
 function readJsonFile<T>(path: string): T | null {
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as T;
+    return JSON.parse(
+      readFileSync(/* turbopackIgnore: true */ path, "utf8"),
+    ) as T;
   } catch {
     return null;
   }
@@ -358,8 +360,8 @@ export function getHistory() {
 }
 
 export function readEnvFile(path = envFile) {
-  const parsed = existsSync(path)
-    ? parseEnvFile(readFileSync(path, "utf8"))
+  const parsed = existsSync(/* turbopackIgnore: true */ path)
+    ? parseEnvFile(readFileSync(/* turbopackIgnore: true */ path, "utf8"))
     : {};
   return Object.fromEntries(
     EDITABLE_ENV_KEYS.map((key) => [key, parsed[key] || ""]),
@@ -423,13 +425,17 @@ export function validatePipelineEnv(env: Record<string, string>) {
 }
 
 export function writeEnvFile(updates: Record<string, string>, path = envFile) {
-  const current = existsSync(path) ? readFileSync(path, "utf8") : "";
+  const current = existsSync(/* turbopackIgnore: true */ path)
+    ? readFileSync(/* turbopackIgnore: true */ path, "utf8")
+    : "";
   validatePipelineEnv({ ...parseEnvFile(current), ...updates });
   const patched = patchEnvFileContent(current, updates);
   if (patched === current) return;
 
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  const mode = existsSync(path) ? statSync(path).mode & 0o777 : 0o600;
+  const mode = existsSync(/* turbopackIgnore: true */ path)
+    ? statSync(/* turbopackIgnore: true */ path).mode & 0o777
+    : 0o600;
   writeFileSync(temporary, patched, {
     encoding: "utf8",
     mode,

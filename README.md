@@ -35,7 +35,7 @@ One excerpt from the digest:
 > The fictional City Desk newsletter publishes a Friday event calendar.  
 > The fictional Studio Notes newsletter outlines a checklist for caption review.
 
-Run `node --test tests/newsletter-process.test.mjs` to exercise the real runner and worker in separate processes with a fixture Gmail MCP server and NotebookLM CLI. The test verifies one delivery to a fixture mailbox and a skipped second run.
+On macOS, Linux or WSL2, run `node --test tests/newsletter-process.test.mjs` to exercise the real runner and worker in separate processes with a fixture Gmail MCP server and NotebookLM CLI. The test verifies one delivery to a fixture mailbox and a skipped second run.
 
 ![Local dashboard with a completed fictional newsletter run](docs/dashboard-fixture.png)
 

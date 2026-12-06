@@ -673,6 +673,7 @@ export function assertRequiredPipelineConfig(config, rootDir = ROOT_DIR) {
   return config;
 }
 
+/** @param {Record<string, string | undefined>} [env] */
 export function loadNewsletterConfig(env = process.env, rootDir = ROOT_DIR) {
   return assertRequiredPipelineConfig(
     parsePipelineConfig(env, rootDir),
