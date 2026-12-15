@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { appendFileSync, existsSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, realpathSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
@@ -296,7 +296,9 @@ async function main() {
   if (result.exitCode) process.exitCode = result.exitCode;
 }
 
-const invokedPath = process.argv[1] ? resolve(process.argv[1]) : "";
+const invokedPath = process.argv[1]
+  ? realpathSync(resolve(process.argv[1]))
+  : "";
 if (invokedPath === fileURLToPath(import.meta.url)) {
   main().catch((error) => {
     console.error(`[runner] ${error.message}`);
